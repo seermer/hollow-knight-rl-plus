@@ -9,7 +9,7 @@ from tensordict import TensorDict
 
 from hollow_knight_rl_plus.components.reward import EventBonus, OnEvent, SignalDelta, StepLimit
 from hollow_knight_rl_plus.core import keys as K
-from hollow_knight_rl_plus.envs.base.codecs import MacroDiscrete
+from hollow_knight_rl_plus.envs.base.codecs import MacroDiscrete, Parameterized
 from hollow_knight_rl_plus.envs.base.inputs import InputEvent, InputTimeline
 from hollow_knight_rl_plus.envs.base.obs import PixelObs
 from hollow_knight_rl_plus.envs.hk.env import EnvFault, HKEnv
@@ -347,3 +347,24 @@ def test_leaving_the_boss_scene_is_a_fault(game):
         assert not env.health().ok and "GG_Waterways" in env.health().reason and not rec[K.VALID].item()
     finally:
         env.close()
+
+
+def test_a_stateful_hybrid_codec_runs_and_its_state_is_recorded(game):
+    """02 §4: the env threads the codec state and stores the state each record's action is decoded with."""
+    env = FakeHKEnv(game, codec=Parameterized(MACROS, low=0.05, high=0.6))
+    assert set(env.action_spec.keys()) == {("type",), ("duration",)}
+    key = (*K.INPUT, "codec_state", "held")
+    assert key in env.record_spec and not env.record_spec[key].meta.privileged
+    env.open()
+    try:
+        first = env.reset()
+        hold = TensorDict(
+            {("action", "type"): torch.tensor([2]), ("action", "duration"): torch.full((1, len(MACROS)), 0.6)}, [1]
+        )
+        second = env.step(hold)  # right+jump for 0.6 s: longer than the tick, so the rest is carried
+        assert env.record_spec.contains(first[0]) and env.record_spec.contains(second[0])
+    finally:
+        env.close()
+    assert (first.get(key) == 0).all()
+    held = second.get(key)[0]
+    assert held.max() == pytest.approx(0.6 - env.tick_s, abs=1e-6) and int((held > 0).sum()) == 2

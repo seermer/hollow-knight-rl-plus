@@ -8,6 +8,7 @@ import torch
 
 from ..agent.actor import Actor, LocalWeightSync
 from ..agent.selectors import ActionSelector
+from ..core import keys as K
 from ..core.counters import Counters
 from ..core.env import EnvAdapter, StepSink
 from ..core.events import EventBus
@@ -42,11 +43,15 @@ class Runner:
         publish_every: int = 1,
         phase_selectors: Sequence[ActionSelector] = (),
         recurrent_on_sync: str = "defer",
+        driver: SyncDriver | None = None,
     ) -> None:
         model = algorithm.model
         everyone = [selector, *phase_selectors]  # the actor's history must serve every selector of the run
+        acting_spec = env.record_spec.merge(model.state_spec(algorithm.acting_modules()))
+        if K.ACTION not in acting_spec:  # earlier records' decisions, for steps such as PreviousAction
+            acting_spec = acting_spec.set(K.ACTION, env.action_spec)
         plan = plan_acting(
-            env.record_spec.merge(model.state_spec(algorithm.acting_modules())),
+            acting_spec,
             algorithm.acting_steps(),
             model,
             algorithm.acting_modules(),
@@ -63,7 +68,7 @@ class Runner:
         self.counters = counters
         self.collector = Collector(env, actor, sinks, counters, spec, sync=self.sync)
         self.learner = Learner(algorithm, self.sync, publish_every)
-        self.driver = SyncDriver(counters, events)
+        self.driver = driver or SyncDriver(counters, events)
 
     def run(self, schedule: Schedule) -> RunReport:
         self.driver.validate(schedule, self.collector.env.can_park)

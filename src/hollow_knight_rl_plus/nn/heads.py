@@ -1,4 +1,4 @@
-"""Value heads."""
+"""Value and policy heads."""
 
 from __future__ import annotations
 
@@ -53,14 +53,33 @@ class CategoricalQHead(nn.Module):
 
 class PolicyHead(nn.Module):
     """Logits over ``num_actions`` (a categorical policy). ``init_gain`` 0.01 with orthogonal init starts the
-    policy near uniform, as PPO implementations do."""
+    policy near uniform, as PPO implementations do. With ``branches`` the logits are ``[branches, num_actions]``:
+    one categorical per value of another field (a conditional field, 04 §2)."""
 
-    def __init__(self, num_actions: int, init: str = "orthogonal", init_gain: float = 0.01) -> None:
+    def __init__(
+        self, num_actions: int, init: str = "orthogonal", init_gain: float = 0.01, branches: int | None = None
+    ) -> None:
         super().__init__()
-        self.net = lazy_linear(num_actions, init, init_gain)
+        self.shape = (num_actions,) if branches is None else (branches, num_actions)
+        self.net = lazy_linear(num_actions * (branches or 1), init, init_gain)
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.net(x)
+        return self.net(x).unflatten(-1, self.shape)
+
+
+class BetaHead(nn.Module):
+    """Beta parameters ``(alpha, beta)``, each ``[size]`` and above 1 (``1 + softplus``: unimodal, so the mode is
+    inside the range), for a bounded action field read by ``BetaPolicy``. A small ``init_gain`` starts near
+    ``alpha = beta``: the middle of the range with a broad spread."""
+
+    def __init__(self, size: int, init: str = "orthogonal", init_gain: float = 0.01) -> None:
+        super().__init__()
+        self.size = size
+        self.net = lazy_linear(2 * size, init, init_gain)
+
+    def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        a, b = (1 + nn.functional.softplus(self.net(x))).unflatten(-1, (2, self.size)).unbind(-2)
+        return a, b
 
 
 class ValueHead(nn.Module):

@@ -13,7 +13,7 @@ from tensordict import TensorDict
 from ...core import keys as K
 from ...core.env import EnvHealth
 from ...core.keys import Key, as_key, key_str
-from ...core.specs import Binary, Categorical, Composite, Leaf, Meta, Unbounded
+from ...core.specs import Binary, Bounded, Categorical, Composite, Leaf, Meta, MultiCategorical, Unbounded
 from .spaces import from_gymnasium
 
 ObsLayout = Literal["auto", "hw", "hwc", "chw", "vector"]
@@ -34,7 +34,9 @@ class GymAdapter:
 
     - The observation becomes ``obs_key`` (default ``obs/pixels``); images are stored channel-first
       (``hw`` gains a channel dim, ``hwc`` is transposed).
-    - The action spec has one field, ``index``, for ``Discrete`` spaces (``action/index``).
+    - The action spec has one field, ``index``, for ``Discrete`` spaces (``action/index``). A ``Dict`` space of
+      ``Discrete``, ``MultiDiscrete`` and bounded ``Box`` spaces gives one field per entry (hybrid actions, e.g.
+      ``action/type`` and ``action/duration``); the env receives a dict of numpy values.
     - ``reward`` is declared privileged by default: it comes from the env's internals (01 §2).
     - ``valid`` is always true: a plain Gymnasium env has no watchdog.
     - ``info_signals`` maps numeric ``info`` entries to ``signals/<name>`` (privileged: env internals), e.g. an
@@ -74,9 +76,18 @@ class GymAdapter:
         self._obs_dtype = obs_spec.dtype
         obs_leaf = Unbounded(shape, obs_spec.dtype, meta=Meta(provenance="pixel"))
         act = from_gymnasium(act_space)
-        if not isinstance(act, Categorical):
-            raise TypeError(f"GymAdapter supports Discrete action spaces for now, got {act_space!r}")
-        self.action_spec = Composite(index=act)
+        self._dict_action = isinstance(act, Composite)
+        if isinstance(act, Categorical):
+            self.action_spec = Composite(index=act)
+        elif isinstance(act, Composite) and all(
+            len(k) == 1 and isinstance(leaf, Categorical | MultiCategorical | Bounded) for k, leaf in act.leaves()
+        ):
+            self.action_spec = act
+        else:
+            raise TypeError(
+                f"GymAdapter supports Discrete action spaces and flat Dict spaces of Discrete, MultiDiscrete and "
+                f"bounded Box entries, got {act_space!r}"
+            )
         self.record_spec = (
             Composite()
             .set(self.obs_key, obs_leaf)
@@ -148,11 +159,18 @@ class GymAdapter:
         obs, info = self._env().reset(seed=seed)
         return self._record(obs, 0.0, False, False, init=True, info=info)
 
+    def _gym_action(self, action: TensorDict) -> Any:
+        values = {}
+        for k, leaf in self.action_spec.leaves():
+            a = action.get((*K.ACTION, *k), None)
+            if a is None:
+                raise KeyError(f"action is missing {key_str((*K.ACTION, *k))}")
+            a = a.detach().cpu().reshape(-1, *leaf.shape)[0]
+            values[k[0]] = int(a) if isinstance(leaf, Categorical) and not leaf.shape else a.numpy()
+        return values if self._dict_action else values["index"]
+
     def step(self, action: TensorDict) -> TensorDict:
-        a = action.get((*K.ACTION, "index"), None)
-        if a is None:
-            raise KeyError(f"action is missing {key_str((*K.ACTION, 'index'))}")
-        obs, reward, terminated, truncated, info = self._env().step(int(a.reshape(-1)[0]))
+        obs, reward, terminated, truncated, info = self._env().step(self._gym_action(action))
         return self._record(obs, float(reward), bool(terminated), bool(truncated), init=False, info=info)
 
     def park(self) -> None:

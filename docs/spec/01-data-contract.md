@@ -90,7 +90,7 @@ class Spec(Protocol):                 # leaves and composites
 | `MultiCategorical(nvec)` | factored discrete (e.g. `FactoredButtons`) |
 | `Binary(shape)` | flags and events |
 | `Composite({name: Spec})` | nested keys; leaf iteration, get/set by `Key`, merge |
-| `Conditional(selector: Key, branches: {value: Spec})` | fields that exist only for some value of another field, e.g. the duration that belongs to the chosen action type of a hybrid action. Implemented with hybrid codecs; reserved now so the contract does not change |
+| `Conditional(selector: Key, branches: {value: Spec})` | fields that exist only for some value of another field, e.g. the duration that belongs to the chosen action type of a hybrid action. `selector` names a sibling field; every branch has one shape and dtype (one stored tensor); rows whose selector value has no branch hold zeros. Implemented in M4; the built-in codecs use the per-type `Bounded(N)` layout of 02 §4 instead |
 
 Rules:
 - Every module except `core/specs.py` and the converters uses these classes only, never torchrl or Gymnasium spec types.

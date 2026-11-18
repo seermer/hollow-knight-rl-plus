@@ -25,32 +25,46 @@ _loaded: list[dict[str, str]] = []
 
 def register(ctx: PluginContext) -> None:
     """Built-in components, by registry group (09 §3.3)."""
-    from .agent import schedules, selectors
-    from .components import after, algorithm, forward, losses, optimize, prepare, reward, targets
+    from .agent import distributions, schedules, selectors
+    from .components import after, algorithm, forward, losses, optimize, prepare, reward, targets, world_model
     from .data.datasets import DatasetSource, MixtureSource
     from .data.episodes import EpisodeFileSink
     from .data.replay import AnchorSampler
     from .data.sinks import BufferSink
     from .data.sources import BufferSource, RolloutSource
     from .envs.atari import atari
-    from .envs.base.codecs import MacroDiscrete
+    from .envs.base.codecs import BinnedParameterized, MacroDiscrete, Parameterized
     from .envs.base.obs import PixelObs
     from .envs.hk.env import HKEnv
-    from .envs.sim.mock import mock
+    from .envs.sim.mock import mock, mock_hybrid
     from .nn.encoders import ConvEncoder
-    from .nn.heads import CategoricalQHead, PolicyHead, ValueHead
+    from .nn.heads import BetaHead, CategoricalQHead, PolicyHead, ValueHead
     from .nn.recurrent import GRUCore
+    from .nn.world_model import LatentDynamics, MLPHead, PixelDecoder
+    from .runners.async_driver import AsyncDriver
+    from .runners.driver import SyncDriver
 
-    for obj in (atari, mock):
+    for obj in (atari, mock, mock_hybrid):
         ctx.component(obj, group="env")
     ctx.component(HKEnv, group="env", name="hk")
-    ctx.component(MacroDiscrete, group="action_codec")
+    for obj in (MacroDiscrete, Parameterized, BinnedParameterized):
+        ctx.component(obj, group="action_codec")
     ctx.component(PixelObs, group="obs_pipeline")
     for obj in (reward.SignalDelta, reward.EventBonus, reward.StepPenalty):
         ctx.component(obj, group="reward_term")
     for obj in (reward.OnEvent, reward.StepLimit):
         ctx.component(obj, group="termination_rule")
-    for obj in (ConvEncoder, CategoricalQHead, PolicyHead, ValueHead, GRUCore):
+    for obj in (
+        ConvEncoder,
+        CategoricalQHead,
+        PolicyHead,
+        BetaHead,
+        ValueHead,
+        GRUCore,
+        LatentDynamics,
+        MLPHead,
+        PixelDecoder,
+    ):
         ctx.component(obj, group="module")
     ctx.component(prepare.StackFrames, group="step", provides=["obs/pixels"])
     ctx.component(prepare.ClipReward, group="step", provides=["reward"])
@@ -59,6 +73,17 @@ def register(ctx: PluginContext) -> None:
         prepare.NStepReturn, group="step", provides=["bootstrap/reward", "bootstrap/discount", "bootstrap/offset"]
     )
     ctx.component(prepare.LifeLossTerminal, group="step", provides=["terminated"])
+    ctx.component(prepare.PreviousAction, group="step", provides=["obs/prev_action"])
+    for obj in (
+        world_model.ReconstructionLoss,
+        world_model.PredictionLoss,
+        world_model.ContinueLoss,
+        world_model.LatentKL,
+        world_model.PolicyGradient,
+    ):
+        ctx.component(obj, group="step")
+    ctx.component(world_model.LambdaReturn, group="step", provides=["target/return", "target/advantage"])
+    ctx.component(world_model.ImaginationSource, group="data_source")
     ctx.component(prepare.NormalizeAdvantage, group="step", provides=["target/advantage"])
     ctx.component(
         forward.Forward, group="step", provides=["pred/q", "pred/q_logits", "pred/latent", "pred/logits", "pred/value"]
@@ -85,6 +110,8 @@ def register(ctx: PluginContext) -> None:
     ctx.component(algorithm.Replay, group="update_loop")
     ctx.component(algorithm.Epochs, group="update_loop")
     ctx.component(algorithm.PipelineAlgorithm, group="algorithm")
+    ctx.component(SyncDriver, group="driver")
+    ctx.component(AsyncDriver, group="driver")
     ctx.component(algorithm.Program, group="program")
     ctx.component(BufferSource, group="data_source")
     ctx.component(RolloutSource, group="data_source")
@@ -95,6 +122,8 @@ def register(ctx: PluginContext) -> None:
     ctx.component(AnchorSampler, group="sampler")
     for obj in (selectors.Greedy, selectors.EpsilonGreedy, selectors.Uniform, selectors.Sample):
         ctx.component(obj, group="action_selector")
+    for obj in (distributions.CategoricalPolicy, distributions.BetaPolicy, distributions.CompositePolicy):
+        ctx.component(obj, group="action_distribution")
     for obj in (schedules.Constant, schedules.Linear, schedules.Exponential, schedules.Cosine, schedules.Piecewise):
         ctx.component(obj, group="scalar_schedule")
     ctx.config_dir("pkg://hollow_knight_rl_plus.conf")

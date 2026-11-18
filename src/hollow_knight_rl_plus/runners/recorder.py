@@ -101,7 +101,7 @@ class DemoRecorder:
         while True:
             nxt = self.env.step(TensorDict({K.ACTION: noop}, batch_size=[1]))
             pressed = self._pressed(nxt)
-            action = self.codec.encode_pressed(pressed, previous)  # after the codec's cleaning rules
+            action = self.codec.encode_pressed(pressed, previous, tick_s=getattr(self.env, "tick_s", None))
             previous = pressed
             if action is None:
                 report.unrepresentable += 1

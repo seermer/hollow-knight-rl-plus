@@ -55,12 +55,15 @@ class ActionDistribution(Protocol):
     def field_log_probs(self, action: TensorDict) -> TensorDict: ...   # per-field, for losses that weight them
 ```
 
+Factories are configured as `model.dist` (or a step's own `dist`); the builder passes it to every selector and policy step that does not set one, and without it they read one categorical field from their logits (M4).
+
 | Factory | Fields | Phase |
 |---|---|---|
 | `Categorical` | one `Categorical` field | v1 |
 | `MultiCategorical` (factored, independent) | one `MultiCategorical` field | v1 |
-| `Composite({field: factory}, conditional=…)` | several fields; optional dependency (e.g. duration conditioned on type) | later (hybrid) |
-| `TanhGaussian`, `Beta` | continuous field | later |
+| `Composite({field: factory}, conditional=…)` | several fields; optional dependency (e.g. duration conditioned on type) | M4 (`CompositePolicy`) |
+| `Beta` | bounded continuous field | M4 (`BetaPolicy`) |
+| `TanhGaussian` | continuous field | later |
 
 Value-based methods do not go through a distribution for learning; their selectors read `pred/q`. For hybrid value methods (P-DQN family) the selector and target steps read both `pred/q` and a parameter head; these are additional steps, not changes to existing ones.
 
@@ -85,7 +88,7 @@ Selectors declare `optional` inputs like steps do (05 §2); the built-in ones re
 | `Sample` | samples the distribution; writes `behavior/log_prob`, `behavior/dist/*` | v1 |
 | `Masked(inner)` | applies `mask/action` before the inner selector | v1 |
 | `Boltzmann`, `NoisyNet` resampling | — | later |
-| `PerField({field: selector})` | composite actions | later (hybrid) |
+| `PerField({field: selector})` | composite actions with a different rule per field; `Sample` over a `CompositePolicy` covers hybrid policies (M4) | later |
 | `Planner(model, search)` | MCTS / MPC over a world model | later (model-based) |
 
 Scalar schedules (`ScalarSchedule`: `Constant`, `Linear`, `Cosine`, `Piecewise`, `Exponential`; named to avoid confusion with run `Schedule`s in 06) are one small reusable type, used by selectors, steps (n-step, γ, coefficients) and optimizers alike.

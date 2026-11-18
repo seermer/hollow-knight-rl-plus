@@ -78,6 +78,10 @@ class ActorHistory:
             self._records.clear()
         self._records.append(record.select(*self.keys)[0])
 
+    def set_last(self, values: TensorDict) -> None:
+        """Add what was decided at the newest record (its ``action/*``), which acting steps read at later ones."""
+        self._records[-1].update(values)
+
     def window(self) -> TensorDict:
         recs = list(self._records)
         pad = self.size - len(recs)
@@ -113,8 +117,12 @@ class Actor:
         self.modules = self.model.acting
         need = {k for s in plan.steps for k in s.requires} | set(plan.module_inputs) | {K.IS_INIT}
         need |= set(plan.selector_inputs)
+        # keys the acting steps create (not ones they modify in place) are not in records
+        need -= {k for s in plan.steps for k in s.provides} - {k for s in plan.steps for k in s.requires}
         self.history = ActorHistory(plan.history, sorted(k for k in need if k != K.MASK_OBSERVED))
         self.layout = WindowLayout(past=plan.history - 1, trained=1, future=0)
+        # acting steps that read earlier decisions (e.g. PreviousAction): the history keeps each record's action
+        self._history_actions = any(k[:1] == K.ACTION for k in self.history.keys)
         self.rng = torch.Generator()
         if seed is not None:
             self.rng.manual_seed(seed)
@@ -205,6 +213,9 @@ class Actor:
                 self._start_episode()
             record = record.clone(recurse=False)
             record.update(self.carry.to(record.device))
+        if self._history_actions:  # not decided yet: a placeholder until the selector has chosen
+            record = record.clone(recurse=False)
+            record.set(K.ACTION, self.action_spec.zero((1,)))
         self.history.push(record)
         window = self.history.window().to(self.device)
         if self.mode == "train":
@@ -216,6 +227,8 @@ class Actor:
         td = self.model.run(td, self.modules)
         out = self.selector(td, ActorContext(counters=counters, action_spec=self.action_spec, rng=self.rng))
         out.set(K.BEHAVIOR_POLICY_VERSION, torch.full(out.batch_size, self.policy_version, dtype=torch.int64))
+        if self._history_actions:
+            self.history.set_last(out.select(K.ACTION).to("cpu")[0])
         if self.state_keys:
             out.update(self.carry.to(out.device))
             nxt = TensorDict({k: td.get(("next_state", *k[1:])) for k in self.state_keys}, batch_size=td.batch_size)

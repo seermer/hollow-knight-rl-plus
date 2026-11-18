@@ -224,10 +224,23 @@ programs:
 ```
 
 ```yaml
-# conf/algo/world_model_sketch.yaml (later; shows the shape only; stages abbreviated)
+# conf/algo/dreamer.yaml (M4; stages abbreviated). The dynamics module is the actor's recurrent core.
 programs:
-  world_model: {source: {_target_: BufferSource}, loop: {_target_: Sequence}, losses: {recon: ..., dyn: ..., rep: ...}}
-  behavior:    {source: {_target_: ImaginationSource, start_from: world_model}, loop: {_target_: Replay}, losses: {actor: ..., critic: ...}}
+  world_model:
+    source: {_target_: BufferSource}
+    loop: {_target_: Replay}
+    stages:
+      prepare: {prev_action: {_target_: PreviousAction, acting: true}}
+      forward: {latent: {_target_: SequenceForward, modules: [wm_encoder, wm_dynamics]}, heads: {_target_: Forward, ...}}
+      losses:  {recon: {_target_: ReconstructionLoss}, reward: {_target_: PredictionLoss}, cont: {_target_: ContinueLoss}, kl: {_target_: LatentKL}}
+  behavior:
+    source: {_target_: ImaginationSource, feature: 512, horizon: 15}
+    loop: {_target_: Replay}
+    trained: 15
+    stages:
+      forward: {heads: {_target_: Forward, modules: [ac_policy, ac_value], positions: all}}
+      targets: {returns: {_target_: LambdaReturn}}
+      losses:  {policy: {_target_: PolicyGradient}, value: {_target_: ValueLoss}, entropy: {_target_: EntropyBonus}}
 ```
 
 ## 7. Tricks
@@ -272,7 +285,7 @@ Some steps compare against what the actor computed when acting: PPO's ratio and 
 | prepare | `StackFrames`, `RewardFromSignals`, `NStepReturn`, `ToFloat`, `RandomShift`, `NormalizeAdvantage`, `NormalizeReward` | `RelabelSignals` (re-run a newer signal source on stored data), intensity aug |
 | forward | `Forward(modules)` | `SPRRollout`, `ImagineRollout` |
 | targets | `QTarget(double)`, `CategoricalTarget`, `QuantileTarget`, `ComputeValues`, `GAE`, `LambdaReturn` | `Munchausen`, `Retrace`, `VTrace` |
-| losses | `TDLoss`, `CategoricalTDLoss`, `QuantileHuberLoss`, `ClippedSurrogate`, `ValueLoss`, `EntropyBonus`, `BehaviorCloning` | `CQLPenalty`, `IQL*`, `LargeMarginLoss`, `SPRLoss`, world-model losses, hybrid losses |
+| losses | `TDLoss`, `CategoricalTDLoss`, `QuantileHuberLoss`, `ClippedSurrogate`, `ValueLoss`, `EntropyBonus`, `BehaviorCloning`; M4: `ReconstructionLoss`, `PredictionLoss`, `ContinueLoss`, `LatentKL`, `PolicyGradient` (policy losses read hybrid actions through `dist`) | `CQLPenalty`, `IQL*`, `LargeMarginLoss`, `SPRLoss` |
 | after | `UpdatePriorities`, `TargetUpdate(every, tau)` (hard copy at `tau = 1`, Polyak otherwise), `ResetNoise`, `KLEarlyStop` | `PeriodicReset(modules, every, shrink_perturb)`, `ScheduleUpdate` |
 
 Value targets read `bootstrap/reward`, `bootstrap/discount` and `bootstrap/offset`, which `NStepReturn` writes in `prepare` (01 §4.2), so any reward change or n-step schedule reaches every value-based method through the same keys.

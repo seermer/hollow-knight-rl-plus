@@ -34,6 +34,7 @@ __all__ = [
     "Categorical",
     "CompatResult",
     "Composite",
+    "Conditional",
     "Leaf",
     "Meta",
     "MultiCategorical",
@@ -447,6 +448,94 @@ class Binary(Leaf):
         return cls(**d)
 
 
+@dataclass(frozen=True, eq=False, repr=False, kw_only=True)
+class Conditional(Leaf):
+    """A field that exists only for some values of a sibling field (01 §2), e.g. the duration that belongs to the
+    chosen type of a hybrid action. ``selector`` names the sibling (a key relative to the enclosing composite);
+    ``branches`` maps each selector value that has the field to the field's spec for it. Rows whose selector value
+    has no branch leave the field unused (it holds zeros).
+
+    The field is stored as one tensor, so every branch has the same shape and dtype. Inside a ``Composite``,
+    ``rand`` draws each row from its selector's branch and ``contains`` checks each row against it; alone, a
+    value is contained if each row fits some branch or is unused (zeros).
+
+        Conditional(selector="type", branches={1: Bounded((), 0.05, 0.4), 3: Bounded((), 0.1, 0.6)})
+    """
+
+    selector: NormKey
+    branches: Mapping[int, Leaf]
+    meta: Meta = _DEFAULT_META
+    shape: tuple[int, ...] = field(init=False, default=_SCALAR)
+    dtype: torch.dtype = field(init=False, default=torch.float32)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "selector", as_key(self.selector))
+        branches = {int(v): b for v, b in dict(self.branches).items()}
+        if not branches:
+            raise ValueError("Conditional needs at least one branch")
+        for v, b in branches.items():
+            if not isinstance(b, Leaf) or isinstance(b, Conditional):
+                raise TypeError(f"Conditional branch {v}: expected a leaf spec, got {b!r}")
+        first = next(iter(branches.values()))
+        if any(tuple(b.shape) != tuple(first.shape) or b.dtype != first.dtype for b in branches.values()):
+            raise ValueError("Conditional: every branch needs the same shape and dtype (the field is one tensor)")
+        object.__setattr__(self, "branches", MappingProxyType(branches))
+        object.__setattr__(self, "shape", first.shape)
+        object.__setattr__(self, "dtype", first.dtype)
+
+    def _rows(self, selector_values: Tensor, value: int) -> Tensor:
+        rows = selector_values == value
+        return rows.reshape(*rows.shape, *([1] * len(self.shape)))
+
+    def rand(
+        self,
+        batch: Any = None,
+        generator: torch.Generator | None = None,
+        mask: Tensor | None = None,
+        selector_values: Tensor | None = None,
+    ) -> Tensor:
+        """Each row from the branch of its selector value; without ``selector_values``, from the first branch."""
+        if mask is not None:
+            raise ValueError("Conditional.rand does not take a mask")
+        b = _batch(batch)
+        if selector_values is None:
+            return next(iter(self.branches.values())).rand(b, generator)
+        out = self.zero(b)
+        for v, branch in self.branches.items():
+            out = torch.where(self._rows(selector_values, v), branch.rand(b, generator), out)
+        return out
+
+    def contains(self, value: Any, selector_values: Tensor | None = None) -> bool:
+        if not isinstance(value, Tensor) or value.dtype != self.dtype or value.ndim < len(self.shape):
+            return False
+        if self.shape and tuple(value.shape[-len(self.shape) :]) != tuple(self.shape):
+            return False
+        if selector_values is not None:
+            return all(branch.contains(value[selector_values == v]) for v, branch in self.branches.items())
+        rows = value.reshape(-1, *self.shape)
+        return all(not r.any() or any(b.contains(r) for b in self.branches.values()) for r in rows)
+
+    def _domain_reasons(self, required: Leaf) -> list[str]:
+        assert isinstance(required, Conditional)
+        if self.selector != required.selector:
+            return [f"selector {key_str(self.selector)} differs from required {key_str(required.selector)}"]
+        reasons = []
+        for v, branch in self.branches.items():
+            if v not in required.branches:
+                reasons.append(f"branch {v} is not allowed by the requirement")
+                continue
+            reasons.extend(f"branch {v}: {r}" for r in branch.compatible(required.branches[v]).reasons)
+        return reasons
+
+    def _fields_dict(self) -> dict:
+        return {"selector": key_str(self.selector), "branches": {str(v): b.to_dict() for v, b in self.branches.items()}}
+
+    @classmethod
+    def _from_fields(cls, d: dict) -> Conditional:
+        branches = {int(v): Spec.from_dict(b) for v, b in d["branches"].items()}
+        return cls(selector=d["selector"], branches=branches, meta=d["meta"])  # type: ignore[arg-type]
+
+
 # --- Composite -------------------------------------------------------------------
 
 
@@ -582,14 +671,24 @@ class Composite(Spec):
         if mask is not None:
             raise ValueError("Composite.rand takes no mask; sample masked leaves individually")
         b = _batch(batch)
-        return TensorDict({n: s.rand(b, generator) for n, s in self._children.items()}, batch_size=b)
+        out = TensorDict({n: s.rand(b, generator) for n, s in self._children.items()}, batch_size=b)
+        for n, s in self._children.items():  # conditional fields follow their sibling selector's values
+            if isinstance(s, Conditional) and s.selector in self:
+                out.set(n, s.rand(b, generator, selector_values=out.get(s.selector)))
+        return out
 
     def contains(self, value: Any) -> bool:
         if not isinstance(value, TensorDict):
             return False
         for k, spec in self.leaves():
             v = value.get(k, None)
-            if v is None or not spec.contains(v):
+            if v is None:
+                return False
+            if isinstance(spec, Conditional):
+                sel = value.get((*k[:-1], *spec.selector), None)
+                if not spec.contains(v, selector_values=sel):
+                    return False
+            elif not spec.contains(v):
                 return False
         return True
 

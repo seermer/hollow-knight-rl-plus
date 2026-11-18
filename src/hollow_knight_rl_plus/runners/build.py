@@ -30,7 +30,9 @@ from ..core.pipeline import StepEntry
 from ..core.registry import Registry, import_path
 from ..core.specs import Composite
 from ..data.replay import ReplayBuffer
+from .async_driver import Spawn
 from .collector import CollectTarget, record_spec
+from .driver import SyncDriver
 from .runner import Runner
 from .schedule import CollectSpec, LearnSpec, Phase
 
@@ -46,6 +48,8 @@ SLOT_GROUPS: tuple[tuple[str, str], ...] = (
     ("algo.programs.*.stages.optimize.grad_transforms.*", "grad_transform"),
     ("algo.programs.*.stages.optimize.lr_scale", "scalar_schedule"),
     ("algo.programs.*.stages.*.*", "step"),
+    ("model.dist", "action_distribution"),
+    ("driver", "driver"),
     ("actor.selector", "action_selector"),
     ("schedule.phases.#.collect.selector", "action_selector"),
     ("buffer.sampler", "sampler"),
@@ -188,15 +192,31 @@ def build_run(
     resolve_targets({"env": env_cfg}, registry)
     env = _make(env_cfg)
     num_actions = [leaf.n for _, leaf in env.action_spec.leaves() if hasattr(leaf, "n")]
-    d["env_info"] = {"num_actions": num_actions[0] if len(num_actions) == 1 else None}
+    d["env_info"] = {
+        "num_actions": num_actions[0] if len(num_actions) == 1 else None,
+        # per action field: n for a categorical field, else its element count (hybrid presets size heads by it)
+        "action_sizes": {
+            K.key_str(k): leaf.n if hasattr(leaf, "n") else int(torch.Size(leaf.shape).numel())
+            for k, leaf in env.action_spec.leaves()
+        },
+    }
     selector_nodes = {"actor": _resolved(d, "actor.selector")}
     for i, phase in enumerate(d.get("schedule", {}).get("phases", []) or []):
         if (phase.get("collect") or {}).get("selector"):
             selector_nodes[f"phase{i}"] = _resolved(d, f"schedule.phases.{i}.collect.selector")
+    policy = _build_policy(_resolved(d, "model.dist"), registry)
     selectors = {}
     for name, node in selector_nodes.items():
         resolve_targets({"actor": {"selector": node}}, registry)
-        selectors[name] = _make(node)
+        selectors[name] = _make(node, **policy)
+        if not selectors[name].compatible(env.action_spec):
+            where = "actor.selector" if name == "actor" else f"schedule.phases.{name[5:]}.collect.selector"
+            fields = ", ".join(f"action/{K.key_str(k)}: {leaf!r}" for k, leaf in env.action_spec.leaves())
+            raise BuildError(
+                f"{where}: {type(selectors[name]).__name__} cannot act on this env's action ({fields}). Value-based "
+                "selectors and the default policy read one categorical field (action/index); an action with "
+                "other fields needs a policy that covers them (model.dist, e.g. algo=ppo_hybrid)"
+            )
     spec = record_spec(env.record_spec, env.action_spec, selectors.values())
     # recurrent state the actor carries is stored with every record (04 §1.1); read from the model config
     model_node = _resolved(d, "model") or {}
@@ -252,7 +272,7 @@ def build_run(
         if node is not None
     }
     programs = {
-        pname: _build_program(pname, pnode, buffer, registry)
+        pname: _build_program(pname, pnode, buffer, registry, policy, model)
         for pname, pnode in (resolved.get("algo", {}).get("programs") or {}).items()
     }
     for pname, program in programs.items():  # 07 §2 step 7: construction must match the description
@@ -266,6 +286,13 @@ def build_run(
     # 8. validate: key graph, specs, privilege, stage order; then the acting path
     algorithm.build(model, counters)
     actor = resolved.get("actor", {})
+    driver = _make(
+        resolved.get("driver") or {"_target_": f"{SyncDriver.__module__}.SyncDriver"},
+        counters=counters,
+        events=events,
+        spawn=Spawn(copy.deepcopy(raw), registry, str(dev)),
+        publish_every=int(actor.get("publish_every", 1)),
+    )
     runner = Runner(
         env,
         algorithm,
@@ -280,6 +307,7 @@ def build_run(
         publish_every=int(actor.get("publish_every", 1)),
         phase_selectors=[s for n, s in selectors.items() if n != "actor"],
         recurrent_on_sync=str(actor.get("recurrent_on_sync", "defer")),
+        driver=driver,
     )
     schedule = _build_schedule(resolved.get("schedule", {}), selectors)
     runner.driver.health_every_s = float(run.get("health_every_s", 60.0))
@@ -331,7 +359,16 @@ def _build_buffer(node: Mapping, spec: Composite, seed: int | None) -> ReplayBuf
         raise BuildError(f"buffer: {e}") from e
 
 
-def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry):
+def _build_policy(node: Any, registry: Registry) -> dict[str, Any]:
+    """``model.dist`` (04 §2), passed as ``dist`` to every selector and step that takes one and does not set its
+    own; empty without one (steps then read one categorical field from their logits)."""
+    if not node:
+        return {}
+    resolve_targets({"model": {"dist": node}}, registry)
+    return {"dist": _make(node)}
+
+
+def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry, policy: Mapping[str, Any], model: Model):
     where = f"algo.programs.{pname}"
     stages: dict[str, dict[str, StepEntry | None]] = {}
     optimize = None
@@ -344,7 +381,7 @@ def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry):
             if e is None:
                 stages[stage][name] = None
                 continue
-            step = _make(e)
+            step = _make(e, **policy)
             step.acting = bool(e.get("acting", False))
             stages[stage][name] = StepEntry(
                 step,
@@ -356,7 +393,7 @@ def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry):
         raise BuildError(f"{where}.stages.optimize: missing optimize rule")
     program_cls = registry.resolve("Program", "program")
     return program_cls(
-        source=_build_source(node["source"], buffer),
+        source=_build_source(node["source"], buffer, model=model, **policy),
         stages=stages,
         optimize=optimize,
         loop=_make(node["loop"]),
@@ -367,7 +404,7 @@ def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry):
     )
 
 
-def _build_source(node: Mapping, buffer: Any) -> Any:
+def _build_source(node: Mapping, buffer: Any, **extra: Any) -> Any:
     """A program's data source. Sources that combine others (``sources: {name: {_target_: ...}}``, e.g.
     ``MixtureSource``) get their parts built first; every source may take the run's buffer and its stored record
     spec (``record_spec``, e.g. for a dataset to load episodes into)."""
@@ -375,8 +412,8 @@ def _build_source(node: Mapping, buffer: Any) -> Any:
     parts = node.get("sources")
     if isinstance(parts, Mapping) and parts and all(isinstance(p, Mapping) and "_target_" in p for p in parts.values()):
         node.pop("sources")
-        return _make(node, sources={n: _build_source(p, buffer) for n, p in parts.items()})
-    return _make(node, buffer=buffer, record_spec=buffer.spec)
+        return _make(node, sources={n: _build_source(p, buffer, **extra) for n, p in parts.items()})
+    return _make(node, buffer=buffer, record_spec=buffer.spec, **extra)
 
 
 def _git_commit() -> str | None:

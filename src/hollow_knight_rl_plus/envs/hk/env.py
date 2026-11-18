@@ -36,7 +36,7 @@ from ...core import keys as K
 from ...core.env import EnvHealth
 from ...core.reward import RewardFn, RewardTerm, Termination, TerminationRule, first_termination
 from ...core.specs import Binary, Composite, Meta, Unbounded
-from ..base.codecs import MacroDiscrete
+from ..base.codecs import ActionCodec
 from ..base.inputs import LOGICAL_INPUTS, InputTimeline
 from ..base.obs import PixelObs
 from . import parts
@@ -59,7 +59,7 @@ class HKEnv:
 
     def __init__(
         self,
-        codec: MacroDiscrete,
+        codec: ActionCodec,
         obs: PixelObs,
         reward: Mapping[str, RewardTerm | None],
         termination: Mapping[str, TerminationRule | None],
@@ -182,6 +182,8 @@ class HKEnv:
         pressed = Meta(provenance="mod", privileged=True)
         for name in LOGICAL_INPUTS:  # what the game read as pressed during the tick before the record
             spec = spec.set((*K.INPUT, name), Binary(meta=pressed))
+        for k, leaf in self.codec.state_spec.leaves():  # the codec state this record's action is decoded with
+            spec = spec.set((*K.INPUT, "codec_state", *k), leaf.with_meta(provenance="input"))
         return spec
 
     # ---- lifecycle ------------------------------------------------------------------------------------
@@ -575,6 +577,8 @@ class HKEnv:
         rec.set(K.MASK_VALID_ACTION, torch.tensor(True))
         for name in LOGICAL_INPUTS:
             rec.set((*K.INPUT, name), torch.tensor(name in pressed))
+        for k, _ in self.codec.state_spec.leaves():
+            rec.set((*K.INPUT, "codec_state", *k), self._codec_state.get(k).clone())
         return rec
 
     def _finish(self, rec: TensorDict) -> TensorDict:

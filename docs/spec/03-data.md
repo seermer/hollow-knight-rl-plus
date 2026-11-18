@@ -58,7 +58,7 @@ class DataSource(Protocol):
 | `BufferSource(buffer)` | Standard replay and on-policy rollouts |
 | `MixtureSource({name: (source, weight)})` | Demos + replay, offline dataset + online replay (RLPD-style); tags rows with `info/source` |
 | `DatasetSource(dataset)` | Offline; read-only memmap |
-| `ImaginationSource(model, policy, start_from: DataSource, horizon)` | Later: model-based rollouts in latent space; rows tagged `info/imagined` |
+| `ImaginationSource(buffer, model, feature, horizon, …)` | M4: the policy acting inside the world model from posterior states of replay windows; `[B, horizon + 1]` rows with record alignment, tagged `info/imagined`, continuation probability in `info/continue`. `feature` (the core's feature size) is in config because the spec is described before the model exists (07 §2) |
 
 ## 3. Sinks
 

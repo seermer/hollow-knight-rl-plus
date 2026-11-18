@@ -8,7 +8,7 @@ import torch
 from tensordict import TensorDict
 from torch import Tensor
 
-from ..agent.distributions import CategoricalDist
+from ..agent.distributions import Policy, default_policy
 from ..agent.schedules import ScalarSchedule, as_schedule
 from ..core import keys as K
 from ..core.keys import Key, NormKey, as_key, key_str
@@ -78,11 +78,8 @@ class CategoricalTDLoss(Step):
         return batch
 
 
-def _policy(batch: TensorDict, logits_key: NormKey) -> CategoricalDist:
-    return CategoricalDist(batch.get(logits_key), batch.get(K.MASK_ACTION, None))
-
-
 def _check_policy(available: Composite, logits_key: NormKey, action_key: NormKey) -> None:
+    """Value-based checks (``CQLPenalty``): one categorical action field with matching ``[n]`` values."""
     action, logits = available[action_key], available[logits_key]
     if not isinstance(action, Categorical):
         raise TypeError(f"{key_str(action_key)} must be Categorical, got {action!r}")
@@ -90,7 +87,23 @@ def _check_policy(available: Composite, logits_key: NormKey, action_key: NormKey
         raise ValueError(f"{key_str(logits_key)} has shape {tuple(logits.shape)}; expected [{action.n}] logits")
 
 
-class ClippedSurrogate(Step):
+class _PolicyStep(Step):
+    """A step that reads the policy through its distribution (04 §2): ``dist`` (``model.dist`` when the config sets
+    one), else one categorical field ``action_key`` from ``logits_key``."""
+
+    def _init_policy(self, dist: Policy | None, logits_key: Key, action_key: Key, *extra: Key) -> None:
+        self.dist = default_policy(dist, logits_key, action_key)
+        self.requires = requirements(*self.dist.requires, *self.dist.action_keys, *extra)
+        self.optional = requirements(*self.dist.optional, K.MASK_ACTION)
+
+    def _check(self, available: Composite) -> None:
+        try:
+            self.dist.check(available)
+        except (KeyError, TypeError, ValueError) as e:
+            raise type(e)(f"{type(self).__name__}: {e}") from e
+
+
+class ClippedSurrogate(_PolicyStep):
     """PPO's clipped policy objective (Schulman et al. 2017) against ``behavior/log_prob``, the probability the
     actor stored (05 §4.1). ``clip`` is a constant or a schedule over counters. Also reports ``approx_kl``
     (the ``(r - 1) - log r`` estimator) and ``clip_fraction``."""
@@ -101,18 +114,18 @@ class ClippedSurrogate(Step):
         logits_key: Key = "pred/logits",
         action_key: Key = "action/index",
         advantage_key: Key = "target/advantage",
+        dist: Policy | None = None,
     ) -> None:
         self.clip = as_schedule(clip)
-        self.logits_key, self.action_key, self.advantage_key = map(as_key, (logits_key, action_key, advantage_key))
-        self.requires = requirements(self.logits_key, self.action_key, self.advantage_key, K.BEHAVIOR_LOG_PROB)
-        self.optional = requirements(K.MASK_ACTION)
+        self.advantage_key = as_key(advantage_key)
+        self._init_policy(dist, logits_key, action_key, self.advantage_key, K.BEHAVIOR_LOG_PROB)
 
     @property
     def provides(self) -> tuple[NormKey, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]
         return (("loss", self.name), ("metric", self.name, "approx_kl"), ("metric", self.name, "clip_fraction"))
 
     def describe(self, available: Composite, model: ModelInfo) -> Composite:
-        _check_policy(available, self.logits_key, self.action_key)
+        self._check(available)
         return (
             Composite()
             .set(("loss", self.name), Unbounded())
@@ -121,7 +134,7 @@ class ClippedSurrogate(Step):
         )
 
     def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
-        new = _policy(batch, self.logits_key).log_prob(batch.get(self.action_key))
+        new = self.dist(batch).log_prob(batch.get(K.ACTION))
         log_ratio = new - batch.get(K.BEHAVIOR_LOG_PROB)
         ratio = log_ratio.exp()
         adv = batch.get(self.advantage_key)
@@ -171,52 +184,57 @@ class ValueLoss(Step):
         return batch
 
 
-class EntropyBonus(Step):
+class EntropyBonus(_PolicyStep):
     """``loss/<name> = -entropy`` of the policy (weight it in the optimize rule, e.g. 0.01)."""
 
-    def __init__(self, logits_key: Key = "pred/logits") -> None:
-        self.logits_key = as_key(logits_key)
-        self.requires = requirements(self.logits_key)
-        self.optional = requirements(K.MASK_ACTION)
+    def __init__(self, logits_key: Key = "pred/logits", dist: Policy | None = None) -> None:
+        self._init_policy(dist, logits_key, "action/index")
+        self.requires = requirements(*self.dist.requires)
+        self._explicit = dist is not None
 
     @property
     def provides(self) -> tuple[NormKey, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]
         return (("loss", self.name), ("metric", self.name, "entropy"))
 
     def describe(self, available: Composite, model: ModelInfo) -> Composite:
+        if self._explicit:
+            self._check(available)
         return Composite().set(("loss", self.name), Unbounded()).set(("metric", self.name, "entropy"), Unbounded())
 
     def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
-        entropy = masked_mean(_policy(batch, self.logits_key).entropy(), loss_mask(batch, ctx.layout))
+        entropy = masked_mean(self.dist(batch).entropy(), loss_mask(batch, ctx.layout))
         ctx.scalars.set(("loss", self.name), -entropy)
         ctx.scalars.set(("metric", self.name, "entropy"), entropy.detach())
         return batch
 
 
-class BehaviorCloning(Step):
+class BehaviorCloning(_PolicyStep):
     """Cross-entropy of the policy's logits against the recorded action (``loss/<name>``): imitation of
     demonstrations or of any recorded behaviour. Positions without a real action are masked by the source."""
 
-    def __init__(self, logits_key: Key = "pred/logits", action_key: Key = "action/index") -> None:
-        self.logits_key, self.action_key = as_key(logits_key), as_key(action_key)
-        self.requires = requirements(self.logits_key, self.action_key)
-        self.optional = requirements(K.MASK_ACTION)
+    def __init__(
+        self, logits_key: Key = "pred/logits", action_key: Key = "action/index", dist: Policy | None = None
+    ) -> None:
+        self._init_policy(dist, logits_key, action_key)
 
     @property
     def provides(self) -> tuple[NormKey, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]
         return (("loss", self.name), ("metric", self.name, "accuracy"))
 
     def describe(self, available: Composite, model: ModelInfo) -> Composite:
-        _check_policy(available, self.logits_key, self.action_key)
+        self._check(available)
         return Composite().set(("loss", self.name), Unbounded()).set(("metric", self.name, "accuracy"), Unbounded())
 
     def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
-        dist = _policy(batch, self.logits_key)
-        action = batch.get(self.action_key)
+        dist = self.dist(batch)
+        action = batch.get(K.ACTION)
         mask = loss_mask(batch, ctx.layout)
         ctx.scalars.set(("loss", self.name), -masked_mean(dist.log_prob(action), mask))
-        with torch.no_grad():
-            ctx.scalars.set(("metric", self.name, "accuracy"), masked_mean((dist.mode() == action).float(), mask))
+        with torch.no_grad():  # accuracy over the categorical fields (a bounded one is never exactly equal)
+            mode = dist.mode()
+            fields = [f for f, d in dist.fields.items() if not d.branch_value] or list(dist.fields)
+            hit = torch.stack([mode[f] == action[f] for f in fields]).all(0)
+            ctx.scalars.set(("metric", self.name, "accuracy"), masked_mean(hit.float(), mask))
         return batch
 
 

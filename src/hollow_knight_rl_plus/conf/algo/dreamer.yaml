@@ -1,0 +1,105 @@
+# @package _global_
+# A world model and an actor-critic that learns inside it, in the style of DreamerV3 (Hafner et al. 2023), for
+# discrete (and, through model.dist, hybrid) actions. Two programs share one model (00 §4 model-based, 05 §1):
+#   world_model: replay windows -> encoder + LatentDynamics (a recurrent core) -> decoder, reward, continuation
+#   behavior:    ImaginationSource (the policy acting inside the world model) -> lambda returns -> REINFORCE + critic
+# The actor runs wm_encoder -> wm_dynamics -> ac_policy, carrying the latent state like any recurrent core.
+# Sizes are small (MockEnv, small Atari crops); scale world_model.* and the heads up for real games.
+world_model:
+  deter: 256
+  stoch: 16
+  classes: 16
+  feature: 512                 # deter + stoch * classes; the imagination source's spec needs it before the model exists
+  horizon: 15
+
+model:
+  acting: [wm_encoder, wm_dynamics, ac_policy]
+  modules:
+    wm_encoder:
+      _target_: ConvEncoder
+      hidden: 256
+      in_keys: [obs/pixels]
+      out_keys: [pred/embed]
+    wm_dynamics:
+      _target_: LatentDynamics
+      deter: ${world_model.deter}
+      stoch: ${world_model.stoch}
+      classes: ${world_model.classes}
+      in_keys: [pred/embed, obs/prev_action, state/wm_dynamics/h, state/wm_dynamics/z]
+      out_keys: [pred/feature, pred/post_logits, pred/prior_logits, next_state/wm_dynamics/h, next_state/wm_dynamics/z]
+    wm_decoder:
+      _target_: PixelDecoder
+      shape: ???                 # the observation's [C, H, W], e.g. [1, 36, 36]
+      in_keys: [pred/feature]
+      out_keys: [pred/recon]
+    wm_reward: {_target_: MLPHead, in_keys: [pred/feature], out_keys: [pred/reward]}
+    wm_continue: {_target_: MLPHead, in_keys: [pred/feature], out_keys: [pred/continue]}
+    ac_policy:
+      _target_: MLPHead
+      outputs: ${env_info.num_actions}
+      init_gain: 0.01
+      in_keys: [pred/feature]
+      out_keys: [pred/logits]
+    ac_value: {_target_: MLPHead, in_keys: [pred/feature], out_keys: [pred/value]}
+
+buffer:
+  capacity: 100000
+  storage: memory
+
+sinks:
+  replay: {_target_: BufferSink, commit: step}
+
+actor:
+  selector: {_target_: Sample}
+  device: cpu
+  publish_every: 1
+  recurrent_on_sync: keep      # the latent state is the world model's belief; new weights apply at once
+
+algo:
+  algorithm: {_target_: PipelineAlgorithm}
+  programs:
+    world_model:
+      source: {_target_: BufferSource}
+      loop: {_target_: Replay, batch_size: 16}
+      trained: 32                # positions per replay window
+      stages:
+        prepare:
+          prev_action: {_target_: PreviousAction, acting: true}
+        forward:
+          latent: {_target_: SequenceForward, modules: [wm_encoder, wm_dynamics]}
+          heads: {_target_: Forward, modules: [wm_decoder, wm_reward, wm_continue]}
+        losses:
+          recon: {_target_: ReconstructionLoss}
+          reward: {_target_: PredictionLoss, pred_key: pred/reward, target_key: reward}
+          cont: {_target_: ContinueLoss}
+          kl: {_target_: LatentKL}
+        optimize:
+          _target_: SingleOptimizer
+          params: "wm_*"
+          optimizer: {_target_: adam, lr: 3.0e-4, eps: 1.0e-8}
+          grad_transforms:
+            clip: {_target_: ClipNorm, max_norm: 1000.0}
+    behavior:
+      source:
+        _target_: ImaginationSource
+        feature: ${world_model.feature}
+        horizon: ${world_model.horizon}
+        start_window: 8
+      loop: {_target_: Replay, batch_size: 64}
+      trained: ${world_model.horizon}
+      stages:
+        forward:
+          heads: {_target_: Forward, modules: [ac_policy, ac_value], positions: all}
+        targets:
+          returns: {_target_: LambdaReturn, gamma: 0.99, lam: 0.95}
+        losses:
+          policy: {_target_: PolicyGradient}
+          value: {_target_: ValueLoss}
+          entropy: {_target_: EntropyBonus}
+        optimize:
+          _target_: SingleOptimizer
+          params: "ac_*"
+          optimizer: {_target_: adam, lr: 1.0e-4, eps: 1.0e-5}
+          weights: {entropy: 3.0e-4}
+          grad_transforms:
+            clip: {_target_: ClipNorm, max_norm: 100.0}

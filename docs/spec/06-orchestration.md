@@ -71,7 +71,7 @@ Phase templates in `conf/schedule/` (values are per run):
 | `sync_ratio` | k steps | `every_k_steps`, must fit in the tick budget (driver warns on overruns) |
 | `offline` | none | `now`, until update count |
 | `eval` | greedy / eval selector, N episodes, sinks tagged eval | none |
-| `continuous` | always | `continuous` — only valid with an async driver; build fails on `SyncDriver` |
+| `continuous` | always | `continuous` — only valid with `AsyncDriver`; build fails on `SyncDriver` |
 
 Realisation details (SyncDriver, M1): `trigger: episode_end` needs a collect target that ends at an episode end (`episodes`, or `steps` with `finish_episode`), so the env is never parked mid-episode; `trigger: now` learns without collecting and needs `per_trigger`; fractional `ratio × steps` carries over to the next trigger; weights are published once `actor.publish_every` updates have run since the last publish (the `EveryKUpdates` policy). Every phase that collects reports `<phase>/return_mean` and `<phase>/episodes` over all its episodes, so an `eval` phase yields `eval/return_mean`.
 
@@ -87,7 +87,7 @@ class Driver(Protocol):
 | Driver | Phase | How it realises learn triggers |
 |---|---|---|
 | `SyncDriver` | v1 | Same process and thread. `episode_end`: park the collector (02 §2.2: game paused by the mod, or driven into the scenario's verified park state), run updates within `max_wall_s`, publish weights, then reset. A schedule that learns between episodes on a scenario with `can_park = false` fails to build. `every_k_steps`: with a `realtime` clock, updates must fit inside the tick and overruns are recorded; with a `step_locked` clock (08 §4.4) the game is paused, so there is no tick budget |
-| `AsyncDriver` | later | Learner in its own process; `BufferSink` replaced by a queue/shared-memory sink, `WeightSync` by shared memory; `ratio` enforced by throttling either side |
+| `AsyncDriver` | M4 | Learner in its own (spawned) process, rebuilt from the run config; buffer sinks replaced by `QueueSink`s that ship records in batches, `WeightSync` by `SharedWeightSync` (shared memory); update counts and metrics come back as reports. A phase may run `ratio × steps` updates (or `per_trigger` per collected chunk; `continuous` without either: as many as it can), the collector waits when the learner is `max_lag_updates` behind, and a phase ends only after its updates are done. Learning never parks the env. On-policy programs (`RolloutSource`) are refused. Chosen with `driver: {_target_: AsyncDriver}` |
 
 GPU sharing: both drivers expose `learner_device_priority` and a cap on learner GPU time, because the game, capture, actor and learner share one GPU and the PC stays in use (00 §1).
 

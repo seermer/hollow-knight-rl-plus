@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 import torch
 from tensordict import TensorDict
+from torch import Tensor, nn
 
 from ..core import keys as K
 from ..core.keys import Key, NormKey, as_key, key_str, loss_mask_key
 from ..core.learning import LearnerContext, ModelInfo, Step, StepContext, loss_mask, requirements
-from ..core.specs import Binary, Bounded, Composite, Leaf, Unbounded
+from ..core.specs import Binary, Bounded, Categorical, Composite, Leaf, Meta, MultiCategorical, Unbounded
 from ..ops.frames import stack_frames
 from ..ops.returns import nstep_bootstrap
 
@@ -218,4 +220,73 @@ class LifeLossTerminal(Step):
         )
         lost = (lives < prev) & prev_ok & ~batch.get(K.IS_INIT).bool()
         batch.set(K.TERMINATED, batch.get(K.TERMINATED).bool() | lost)
+        return batch
+
+
+#: how ``action_features`` encodes one action field: ``(key, "categorical", (n,))``, ``(key, "multi", nvec)``
+#: or ``(key, "value", shape)``; plain data, so steps holding it copy and pickle cheaply
+ActionLayout = list[tuple[NormKey, str, tuple[int, ...]]]
+
+
+def action_layout(action_spec: Composite) -> ActionLayout:
+    out: ActionLayout = []
+    for k, leaf in action_spec.leaves():
+        if isinstance(leaf, Categorical):
+            out.append((k, "categorical", (leaf.n,)))
+        elif isinstance(leaf, MultiCategorical):
+            out.append((k, "multi", tuple(leaf.nvec)))
+        else:
+            out.append((k, "value", tuple(leaf.shape)))
+    return out
+
+
+def action_features(action: TensorDict, layout: Sequence[tuple[NormKey, str, tuple[int, ...]]]) -> Tensor:
+    """``action/*`` as one float vector per position: categorical fields one-hot, multi-categorical fields one-hot
+    per factor, other fields as their values (flattened)."""
+    parts = []
+    for k, kind, dims in layout:
+        v = action.get(k)
+        if kind == "categorical":
+            parts.append(nn.functional.one_hot(v.long().clamp(0, dims[0] - 1), dims[0]).float())
+        elif kind == "multi":
+            parts += [nn.functional.one_hot(v[..., i].long(), n).float() for i, n in enumerate(dims)]
+        else:
+            parts.append(v.float().flatten(v.ndim - len(dims)))
+    return torch.cat(parts, -1)
+
+
+def action_size(layout: Sequence[tuple[NormKey, str, tuple[int, ...]]]) -> int:
+    return sum(sum(dims) if kind != "value" else int(torch.Size(dims).numel()) for _, kind, dims in layout)
+
+
+class PreviousAction(Step):
+    """``key`` (default ``obs/prev_action``): the action taken at the record before, as features
+    (``action_features``); zeros at an episode start and where the window has no earlier record. Recurrent world
+    models condition their next state on it. Mark it ``acting: true``: the actor keeps each decision in its history
+    (04 §4.1), so acting and learning see the same input."""
+
+    def __init__(self, key: Key = "obs/prev_action") -> None:
+        self.key = as_key(key)
+        self.requires = requirements(K.ACTION, K.IS_INIT, K.MASK_OBSERVED)
+        self.context = 1
+        self.fields: ActionLayout = []
+
+    @property
+    def provides(self) -> tuple[NormKey, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return (self.key,)
+
+    def describe(self, available: Composite, model: ModelInfo) -> Composite:
+        sub = available[K.ACTION]
+        assert isinstance(sub, Composite)
+        self.fields = action_layout(sub)
+        return Composite().set(self.key, Unbounded((action_size(self.fields),), meta=Meta(provenance="derived")))
+
+    def __call__(self, batch: TensorDict, ctx: StepContext) -> TensorDict:
+        feats = action_features(batch.get(K.ACTION), self.fields)
+        prev = torch.zeros_like(feats)
+        prev[:, 1:] = feats[:, :-1]
+        keep = ~batch.get(K.IS_INIT).bool()
+        keep[:, 1:] &= batch.get(K.MASK_OBSERVED).bool()[:, :-1]
+        keep[:, 0] = False
+        batch.set(self.key, prev * keep.unsqueeze(-1))
         return batch

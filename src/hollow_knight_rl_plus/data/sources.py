@@ -51,6 +51,9 @@ class RolloutSource(BufferSource):
     that starts or ends mid-episode, and the steps reading it mask what they cannot compute there.
     """
 
+    #: each rollout must come from the weights that learn from it (drivers that learn while collecting refuse it)
+    on_policy = True
+
     def __init__(self, buffer: Buffer, clear_after: bool = True) -> None:
         if not isinstance(buffer, ReplayBuffer):
             raise TypeError("RolloutSource needs a ReplayBuffer (it reads records in write order)")

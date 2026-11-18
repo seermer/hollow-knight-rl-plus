@@ -1,0 +1,30 @@
+# @package _global_
+# PPO over a hybrid action (00 §4, 04 §2): an action type and a duration per type, as `Parameterized` codecs
+# and `env=mock_hybrid` give. The type is categorical; the chosen type's duration is Beta-distributed on its
+# range (Chou et al. 2017); only the chosen branch counts in the log-probability, and the entropy is
+# H(type) + E_type[H(duration | type)]. Everything else is the PPO preset.
+defaults:
+  - ppo
+
+model:
+  acting: [encoder, policy_head, duration_head]
+  modules:
+    policy_head: {num_actions: "${env_info.action_sizes.type}"}
+    duration_head:
+      _target_: BetaHead
+      size: "${env_info.action_sizes.duration}"
+      in_keys: [pred/latent]
+      out_keys: [pred/alpha, pred/beta]
+  dist:
+    _target_: CompositePolicy
+    fields:
+      type: {_target_: CategoricalPolicy, logits_key: pred/logits, field: type}
+      duration: {_target_: BetaPolicy, alpha_key: pred/alpha, beta_key: pred/beta, field: duration}
+    conditional: {duration: type}
+
+algo:
+  programs:
+    main:
+      stages:
+        forward:
+          online: {modules: [encoder, policy_head, duration_head, value_head]}

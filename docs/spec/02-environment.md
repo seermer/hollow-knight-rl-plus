@@ -205,8 +205,8 @@ The env passes `decode()` and `mask()` only the signals listed in `requires_sign
 |---|---|---|
 | `MacroDiscrete` | `index: Categorical(N)`; macro table in config | v1 |
 | `FactoredButtons` | `buttons: MultiCategorical([3, 3, 2, 2, 2, 2, …])` held for the tick | v1 |
-| `Parameterized` | `type: Categorical(N)`, `duration: Bounded(N, low, high)` (parameter per type, only the chosen one used) | later |
-| `BinnedParameterized` | `type: Categorical(N)`, `duration_bin: Categorical(K)` | later |
+| `Parameterized` | `type: Categorical(N)`, `duration: Bounded(N, low, high)` (parameter per type, only the chosen one used): how long the macro's held inputs stay held; types that hold nothing have `low = high = 0`; longer-than-tick holds carry in `state_spec` (`held`) | M4 |
+| `BinnedParameterized` | `type: Categorical(N)`, `duration_bin: Categorical(K)` (indices into a list of durations) | M4 |
 | `AnalogStick` | `stick: Bounded(2)`, `buttons: MultiCategorical(…)` | later, needs `axes` |
 
 Codecs are stateful only through this explicit state (e.g. a hold still in progress from the previous tick). The env owns it: it calls `initial_state()` at reset, passes the state into every `decode()` and `mask()`, keeps the returned state, and stores the state used at tick `k` under `input/codec_state/*` of record `k` (spec from `state_spec`). With an action delay (§2.1), `decode()` runs on the action executed at that tick, so the state follows execution order. The demo recorder threads the state through `encode()` the same way. A stateless codec returns its input state unchanged, so replacing it with a stateful one needs no change to the env loop. Codec state that the policy should see is exposed through a non-privileged observation, as with `obs/pending_actions`.

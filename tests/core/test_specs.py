@@ -181,3 +181,23 @@ def test_plugin_spec_classes_register_for_from_dict():
 
     spec = PluginLeaf((2,))
     assert Spec.from_dict(spec.to_dict()) == spec
+
+
+def test_conditional_fields_follow_their_selector():
+    from hollow_knight_rl_plus.core.specs import Conditional
+
+    cond = Conditional(selector="type", branches={1: Bounded((), 0.05, 0.4), 3: Bounded((), 0.1, 0.6)})
+    spec = Composite(type=Categorical(4), duration=cond)
+    td = spec.rand((2000,), generator=torch.Generator().manual_seed(0))
+    assert spec.contains(td)
+    t, d = td["type"], td["duration"]
+    assert d[t == 1].max() <= 0.4 and d[t == 3].min() >= 0.1 and (d[(t == 0) | (t == 2)] == 0).all()
+    bad = td.clone()
+    bad["duration"][bad["type"] == 1] = 0.5  # inside branch 3's range, not branch 1's
+    assert cond.contains(bad["duration"]) and not spec.contains(bad)
+    assert Spec.from_dict(spec.to_dict()) == spec
+    assert cond.compatible(cond) and cond.compatible(Unbounded())
+    narrower = Conditional(selector="type", branches={1: Bounded((), 0.0, 1.0)})
+    assert not cond.compatible(narrower)  # branch 3 is not allowed
+    with pytest.raises(ValueError, match="same shape and dtype"):
+        Conditional(selector="type", branches={0: Bounded((), 0, 1), 1: Bounded((2,), 0, 1)})

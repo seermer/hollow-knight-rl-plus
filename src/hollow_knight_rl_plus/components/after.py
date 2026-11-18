@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import torch
 from tensordict import TensorDict
 
-from ..agent.distributions import CategoricalDist
+from ..agent.distributions import Policy, default_policy
 from ..core import keys as K
 from ..core.keys import Key, as_key
 from ..core.learning import LearnerContext, ModelInfo, Step, loss_mask, requirements
@@ -89,19 +89,22 @@ class KLEarlyStop(Step):
     ``ctx.scratch["stop"]``. Computed from the logits of this update's forward pass."""
 
     def __init__(
-        self, target_kl: float = 0.015, logits_key: Key = "pred/logits", action_key: Key = "action/index"
+        self,
+        target_kl: float = 0.015,
+        logits_key: Key = "pred/logits",
+        action_key: Key = "action/index",
+        dist: Policy | None = None,
     ) -> None:
         self.target_kl = target_kl
-        self.logits_key, self.action_key = as_key(logits_key), as_key(action_key)
-        self.requires = requirements(self.logits_key, self.action_key, K.BEHAVIOR_LOG_PROB)
-        self.optional = requirements(K.MASK_ACTION)
+        self.dist = default_policy(dist, logits_key, action_key)
+        self.requires = requirements(*self.dist.requires, *self.dist.action_keys, K.BEHAVIOR_LOG_PROB)
+        self.optional = requirements(*self.dist.optional, K.MASK_ACTION)
 
     def describe(self, available: Composite, model: ModelInfo) -> Composite:
         return Composite()
 
     def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
-        dist = CategoricalDist(batch.get(self.logits_key), batch.get(K.MASK_ACTION, None))
-        log_ratio = dist.log_prob(batch.get(self.action_key)) - batch.get(K.BEHAVIOR_LOG_PROB)
+        log_ratio = self.dist(batch).log_prob(batch.get(K.ACTION)) - batch.get(K.BEHAVIOR_LOG_PROB)
         mask = loss_mask(batch, ctx.layout)
         kl = float((((log_ratio.exp() - 1) - log_ratio) * mask).sum() / mask.sum().clamp(min=1))
         if kl > self.target_kl:

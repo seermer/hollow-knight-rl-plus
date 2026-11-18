@@ -12,7 +12,7 @@ from ..core import keys as K
 from ..core.counters import CounterSnapshot
 from ..core.keys import Key, NormKey, as_key
 from ..core.specs import Categorical, Composite, Unbounded
-from .distributions import CategoricalDist
+from .distributions import Policy, default_policy
 from .schedules import ScalarSchedule, as_schedule
 
 
@@ -63,7 +63,9 @@ class Greedy(ActionSelector):
         self.requires = (self.q_key,)
 
     def compatible(self, action_spec: Composite) -> bool:
-        return _single_categorical(action_spec, self.action_key) is not None
+        """One categorical field and nothing else: a Q value per action cannot choose other fields (00 §4)."""
+        only = len(list(action_spec.leaves())) == 1
+        return only and _single_categorical(action_spec, self.action_key) is not None
 
     def greedy(self, td: TensorDict) -> Tensor:
         q = td.get(self.q_key)
@@ -100,33 +102,45 @@ class EpsilonGreedy(Greedy):
 
 
 class Uniform(ActionSelector):
-    """Uniform random actions from the action spec (warm-up); respects ``mask/action`` for a single field."""
+    """Uniform random actions from the action spec (warm-up). ``mask/action`` restricts the first categorical
+    field (the action type of a hybrid action; the env's mask is over that field)."""
 
     def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
         out = TensorDict({}, batch_size=td.batch_size)
+        masked = False
         for k, spec in ctx.action_spec.leaves():
-            mask = _legal(td, spec.n) if isinstance(spec, Categorical) else None
+            mask = None
+            if isinstance(spec, Categorical) and not masked:
+                mask, masked = _legal(td, spec.n), True
             out.set((*K.ACTION, *k), spec.rand(td.batch_size, generator=ctx.rng, mask=mask))
         return out
 
 
 class Sample(ActionSelector):
-    """Samples the categorical policy in ``logits_key`` over legal actions; writes ``behavior/log_prob``, which
-    on-policy losses compare against (05 §4.1). With ``mode=True`` takes the most likely action instead (the log
-    probability is still that action's)."""
+    """Samples the policy over legal actions; writes ``behavior/log_prob``, which on-policy losses compare against
+    (05 §4.1). With ``mode=True`` takes the most likely action instead (the log probability is still that
+    action's). ``dist`` is the policy (04 §2; the builder passes ``model.dist`` when the config sets one); without
+    it, one categorical field ``action_key`` from ``logits_key``."""
 
-    def __init__(self, logits_key: Key = "pred/logits", action_key: Key = "action/index", mode: bool = False) -> None:
-        self.logits_key, self.action_key, self.mode = as_key(logits_key), as_key(action_key), mode
-        self.requires = (self.logits_key,)
+    def __init__(
+        self,
+        logits_key: Key = "pred/logits",
+        action_key: Key = "action/index",
+        mode: bool = False,
+        dist: Policy | None = None,
+    ) -> None:
+        self.dist = default_policy(dist, logits_key, action_key)
+        self.mode = mode
+        self.requires = self.dist.requires
+        self.optional = tuple(dict.fromkeys((*self.dist.optional, K.MASK_ACTION)))
         self.behavior_spec = Composite().set(K.BEHAVIOR_LOG_PROB, Unbounded())
 
     def compatible(self, action_spec: Composite) -> bool:
-        return _single_categorical(action_spec, self.action_key) is not None
+        return self.dist.compatible(action_spec)
 
     def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
-        logits = td.get(self.logits_key)
-        dist = CategoricalDist(logits, _legal(td, logits.shape[-1]))
+        dist = self.dist(td)
         action = dist.mode() if self.mode else dist.sample(ctx.rng)
-        return TensorDict(
-            {self.action_key: action, K.BEHAVIOR_LOG_PROB: dist.log_prob(action)}, batch_size=td.batch_size
-        )
+        out = TensorDict({K.ACTION: action}, batch_size=td.batch_size)
+        out.set(K.BEHAVIOR_LOG_PROB, dist.log_prob(action))
+        return out

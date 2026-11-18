@@ -2,7 +2,8 @@
 
 A plug-and-play reinforcement learning framework for Hollow Knight boss fights from pixels. Methods are
 assembled from small keyed components, so a trick is one component plus a config patch, usable by every
-method that provides the keys it needs. Rainbow is the first baseline; Atari and a mock env validate it.
+method that provides the keys it needs. Rainbow and PPO are the baselines, with hybrid actions (a type and a
+duration) and a world-model preset that learns in imagination; Atari and mock envs validate them.
 
 The design lives in [docs/spec](docs/spec/00-overview.md); this file is the quickstart.
 
@@ -29,6 +30,9 @@ uv run hkrl train +experiment=atari_ppo env.game=Pong            # PPO, CleanRL 
 uv run hkrl train +experiment=atari_der env.game=KungFuMaster    # data-efficient Rainbow, published DER setting
 uv run hkrl train algo=bc schedule=offline dataset.roots=[outputs/<run>]   # behaviour cloning from episode files
 uv run hkrl record +experiment=hk_hornet           # record your own play as demonstrations (game window comes to front)
+uv run hkrl train env=mock_hybrid algo=ppo_hybrid schedule=tiny_onpolicy   # hybrid actions: a type and a duration
+uv run hkrl train algo=dreamer env.size=36 "model.modules.wm_decoder.shape=[1,36,36]"   # world model, learning in imagination
+uv run hkrl train driver._target_=AsyncDriver      # the learner in its own process, learning while the env runs
 ```
 
 Any config value can be overridden on the command line (Hydra syntax). Runs write `metrics.csv`,
@@ -55,11 +59,12 @@ invalid, and the next reset restores the window. Keep the PC from sleeping.
 
 | Config group | What it chooses |
 |---|---|
-| `env` | `mock`, `atari`, `hk` (Hollow Knight; the fight comes from `scenario`) |
-| `algo` | method presets: model, buffer, actor, programs of steps (`rainbow`) |
+| `env` | `mock`, `mock_hybrid`, `atari`, `hk` (Hollow Knight; the fight comes from `scenario`) |
+| `algo` | method presets: model, buffer, actor, programs of steps (`rainbow`, `rainbow_rnn`, `ppo`, `ppo_hybrid`, `bc`, `dreamer`) |
 | `schedule` | phases: warm-up, training with a replay ratio, evaluation (`smoke`, `tiny`, `atari100k`) |
 | `trick` | patches over presets (`drq`, `polyak`), enabled with `+trick=[a,b]` |
 | `experiment` | bundles of the above (`atari_sanity`) |
+| `driver` | `SyncDriver` (default: collect and learn in turn) or `AsyncDriver` (learner process) |
 
 A program is a list of stages (`prepare`, `forward`, `targets`, `losses`, `optimize`, `after`), each a
 dict of named steps. The builder orders steps by the keys they read and write, checks that every key a

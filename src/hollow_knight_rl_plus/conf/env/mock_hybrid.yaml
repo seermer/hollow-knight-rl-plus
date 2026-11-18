@@ -1,0 +1,7 @@
+# HybridMockEnv: a type and a duration per type (action/type, action/duration); see envs/sim/mock.py.
+_target_: mock_hybrid
+num_types: 3
+size: 36
+episode_length: 12
+levels: 3
+seed: ${run.seed}
