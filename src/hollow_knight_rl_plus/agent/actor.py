@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import time
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Sequence
 
 import torch
 from tensordict import TensorDict
+from torch import Tensor
+from torch.nn.parameter import UninitializedTensorMixin
 
 from ..core import keys as K
 from ..core.counters import CounterSnapshot
@@ -18,6 +20,23 @@ from ..core.specs import Composite
 from ..core.sync import WeightsPacket
 from .model import Model
 from .selectors import ActionSelector, ActorContext
+
+
+@torch.no_grad()
+def _copy_into(dst: list[Tensor], src: list[Tensor]) -> None:
+    """``dst[i].copy_(src[i])`` for all i, with one transfer per (source device, dtype, target device) group
+    instead of one per tensor: per-tensor device copies dominated weight loading in profiles."""
+    groups: dict[tuple, list[int]] = defaultdict(list)
+    for i, s in enumerate(src):
+        groups[(s.device, s.dtype, dst[i].device)].append(i)
+    for (src_dev, _, dst_dev), idx in groups.items():
+        targets = [dst[i] for i in idx]
+        if src_dev == dst_dev:
+            torch._foreach_copy_(targets, [src[i] for i in idx])
+            continue
+        flat = torch.cat([src[i].reshape(-1) for i in idx]).to(dst_dev)
+        parts = flat.split([src[i].numel() for i in idx])
+        torch._foreach_copy_(targets, [p.view_as(t) for p, t in zip(parts, targets, strict=True)])
 
 
 class LocalWeightSync:
@@ -118,13 +137,28 @@ class Actor:
         self.history.clear()
 
     def load_weights(self, packet: WeightsPacket) -> None:
-        _missing, unexpected = self.model.load_state_dict(packet.state, strict=False)
-        if unexpected:
-            raise KeyError(f"weights packet has unknown entries {unexpected[:5]}")
+        state = packet.state
+        targets = self._weight_targets()
+        if targets is not None and all(k in targets and targets[k].shape == v.shape for k, v in state.items()):
+            _copy_into([targets[k] for k in state], list(state.values()))
+        else:  # first load (lazy modules still to materialise) or a mismatch worth load_state_dict's error
+            _missing, unexpected = self.model.load_state_dict(state, strict=False)
+            if unexpected:
+                raise KeyError(f"weights packet has unknown entries {unexpected[:5]}")
+            self._targets = None
         for step in self.plan.steps:
             if step.name in packet.steps:
                 step.load_state_dict(packet.steps[step.name])
         self.policy_version = packet.version
+
+    def _weight_targets(self) -> dict[str, Tensor] | None:
+        """The model's own parameters and buffers by state-dict name; None while any is still lazy."""
+        if getattr(self, "_targets", None) is None:
+            state = self.model.state_dict(keep_vars=True)
+            if any(isinstance(t, UninitializedTensorMixin) for t in state.values()):
+                return None
+            self._targets = state
+        return self._targets
 
     @torch.inference_mode()
     def act(self, record: TensorDict, counters: CounterSnapshot) -> TensorDict:

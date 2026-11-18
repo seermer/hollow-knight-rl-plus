@@ -13,3 +13,7 @@ wheels/
 outputs/
 multirun/
 outputs_*.log
+
+# C# build output (helper mod)
+mods/*/bin/
+mods/*/obj/

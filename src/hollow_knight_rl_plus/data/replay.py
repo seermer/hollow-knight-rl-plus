@@ -54,7 +54,6 @@ class AnchorSampler:
         if callable(self.beta):
             return float(self.beta(counters if counters is not None else CounterSnapshot()))
         return float(self.beta)
-        self._capacity = 0
 
     def bind(self, capacity: int) -> None:
         self._capacity = capacity

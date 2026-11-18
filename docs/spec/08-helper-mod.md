@@ -6,7 +6,8 @@
 |---|---|
 | Allowed roles | Input injection + keep running in background; expose signals; reset automation; time control |
 | Packaging | **One mod**, one socket protocol, every role behind a feature flag. All flags off = vanilla game behaviour |
-| Source | Own mod in this repo (`mods/HKRLBridge/`, C#, on the [Hollow Knight Modding API](https://github.com/hk-modding/api)), versioned together with the Python side |
+| Source | Own mod in this repo (`mods/HKRLBridge/`, C#), versioned together with the Python side. A [BepInEx 5](https://github.com/BepInEx/BepInEx) plugin: the current game build (1.5.12620, Unity 6) is not supported by the older Hollow Knight Modding API (M0, 2026-11-17) |
+| Isolation | RL launches load BepInEx from a separate tree (`<game>/HKRL/BepInEx`) holding only this plugin, so the user's own plugins never change what the policy sees and normal launches never load this one. Saves are redirected to an RL-only folder before the game reads them (fail closed); the game's registry settings are exported before launch and restored after exit |
 | Observation purity | The policy still observes captured pixels only. The mod draws nothing on screen, and nothing it reports reaches acting modules unless explicitly allowed (§5) |
 
 Every role maps to an existing framework slot, so each one can be replaced by a vanilla implementation independently:
@@ -39,12 +40,12 @@ class ModConnection:                       # one per env; shared by every mod-ba
 | Aspect | Spec |
 |---|---|
 | Transport | Local only: TCP on `127.0.0.1` (port in config) or a Windows named pipe. Never binds to a non-loopback interface |
-| Framing | Length-prefixed messages; MessagePack body (JSON allowed in debug mode) |
+| Framing | Length-prefixed messages with a JSON body (protocol 0.1.0). M0 measured about 0.1 ms mod → Python for one snapshot per frame, so a binary body is not needed; changing it is a major version |
 | Versioning | `protocol_version` (semver) in the handshake; major mismatch refuses to connect |
-| Timestamps | Every message from the mod carries the game frame counter and the game's unscaled time, so Python can align signals and inputs with captured frames |
+| Timestamps | Every message from the mod carries the game frame counter, the game's unscaled time, and a QueryPerformanceCounter timestamp, which is the clock of Python's `time.perf_counter()` and of WGC frame times, so signals, inputs and captured frames share one time base |
 | Heartbeat | Both sides; on missed heartbeats the mod follows the recovery policy of §6 |
 
-Message families (names illustrative; the schema lives in `mods/HKRLBridge/protocol/` and is generated for both languages):
+Message families (the schema lives in `mods/HKRLBridge/protocol/PROTOCOL.md`; generating it for both languages is deferred while the protocol is small):
 
 | Family | Direction | Content |
 |---|---|---|
@@ -61,7 +62,8 @@ Message families (names illustrative; the schema lives in `mods/HKRLBridge/proto
 
 ### 4.1 Input and background running
 
-- The mod applies timelines through the game's own input layer, so the game sees them as player input regardless of window focus. Exactly where to hook (the game's action set or a virtual device in its input library) is an implementation detail to confirm in M0.
+- The mod applies timelines through the game's own input layer, so the game sees them as player input regardless of window focus. It replaces the binding evaluation of the hero's action set (InControl `PlayerAction.UpdateBindings`), so while the role is on the hero reads only the mod and physical devices are ignored, and it turns off the input library's suspend-in-background.
+- Timeline offsets are in **game time at 1×**: frames × the fixed frame delta under `step_locked`/`accelerated`, unscaled wall time under `realtime`, frozen during a soft pause. Unity's unscaled time follows the wall clock even with a fixed frame delta, so it cannot serve.
 - With the role enabled, the mod keeps the game simulating and rendering while unfocused. `WGC` capture still needs the window not minimised; the `Watchdog` reports minimisation.
 - `ModSocketSink.capabilities = InputCapabilities(background_safe=True, axes=True, …)`.
 
@@ -83,13 +85,15 @@ Three clock modes, all behind `StepClock`:
 |---|---|---|
 | `realtime` | Game runs at 1×; clock paces decisions on wall time | Default for evaluation; matches the unmodified game |
 | `step_locked` | Game paused between decisions; each env step = "apply input, advance N frames, pause". Capture waits for a frame at or after the reported frame counter | Removes real-time pressure: learning can run between any two steps; latency becomes exactly constant |
-| `accelerated` | Game runs at time scale s > 1 with paced decisions | More experience per hour, if rendering and capture keep up |
+| `accelerated` | Game runs faster than 1× with paced decisions | More experience per hour, if rendering and capture keep up |
+
+Realisation (M0): `step_locked` and `accelerated` fix the game time of every frame to `1/fps` (Unity `Time.captureDeltaTime`), so game behaviour does not depend on how long a frame took. `step_locked` adds a gate at the start of each frame that lets through only the frames a step asked for: while it waits the game neither simulates nor renders, and the last rendered frame is the step's result. `accelerated` paces frames at `fps × scale` (the game's own time scale is capped at 1 without cheats). A wait in the gate is bounded (`max_block_s`), after which the mod switches to a **soft pause**: frames keep rendering with the game's time scale held at 0 through its own `TimeManager`. The soft pause is also the park state (02 §2.2) and the recovery pause (§6).
 
 Consequences recorded for later work:
 - **Transfer.** `step_locked` and `accelerated` remove reaction-time pressure and the action delay the policy would face at 1×. Evaluation phases therefore default to `realtime`. Delay can be reproduced in `step_locked` with `action_delay_ticks` (02 §2.1) to keep the MDP close to real-time play.
-- **Capture sync.** In `step_locked` mode the env must tie a captured frame to a frame counter; the mod reports the counter, and the `FrameSource` waits until a newer frame than the last step arrives. Whether a paused Unity game still presents frames to WGC is an M0 check.
+- **Capture sync.** In `step_locked` mode the env must tie a captured frame to a frame counter; the mod reports the counter, and the `FrameSource` waits until a newer frame than the last step arrives. M0: the step's last frame reaches WGC a few milliseconds after the mod reports it (results note), and a soft-paused game keeps presenting frames.
 - **Schedules.** With `step_locked`, the `sync_ratio` schedule template no longer has a tick budget to overrun, so `SyncDriver` can learn every k steps at any replay ratio. Nothing in 06-orchestration changes; only the driver's overrun warnings stop applying.
-- **Physics.** Time scale and frame stepping are assumed not to change game behaviour; verified in M0 by replaying a scripted input sequence in each mode and comparing outcomes.
+- **Physics.** Time scale and frame stepping must not change game behaviour. M0 replayed a scripted input sequence in each mode: the hero's trajectories agree within the run-to-run spread of realtime itself.
 
 ## 5. Privileged signals
 
@@ -103,16 +107,18 @@ Signals from the mod are information the pixels do not contain. The data contrac
 
 - All flags off ⇒ the mod is inert; this is tested.
 - **Recovery policy** (one policy for disconnect, heartbeat loss, and focus/save events the mod cannot handle): the mod releases all inputs at once; if time control is on, it pauses the game so the fight state is kept for the Python side to decide (resume, or invalidate and reset). If no reconnection arrives within `recovery_grace_s` (config), or on a clean close, the mod restores normal time scale and unpauses, so the user is never left with a frozen game. Python treats any recovery as an env health event (watchdog), and the affected interval is invalidated (01 §4.4).
-- The mod never writes save files except through the game's own flow; scenario loading uses a dedicated save slot configured per scenario.
+- The mod never writes save files except through the game's own flow, and only into its own save folder (§1 Isolation); scenario loading uses a slot of that folder configured per scenario.
 - The protocol is loopback-only and unauthenticated by design; it is documented as such.
 
 ## 7. M0 checks for the mod
 
 | Check | Pass criterion |
 |---|---|
-| Modding API loads on the installed game version | Mod loads, handshake succeeds |
+| Mod loads on the installed game version | Mod loads, handshake succeeds |
 | Input reaches the game unfocused | Scripted timeline produces the expected movement with another app focused |
 | Background running | Game keeps simulating and rendering while unfocused and covered |
 | Signal alignment | Signal frame counters line up with captured frames (latency measured) |
 | Reset | 100 consecutive resets without manual intervention |
 | Time control | Step-locked and accelerated runs reproduce a scripted sequence's outcome; paused game still yields capturable frames |
+
+Results: [M0 feasibility note](../results/2026-11-17-m0-feasibility.md); rerun with `scripts/m0_hk_feasibility.py` after game or mod updates.

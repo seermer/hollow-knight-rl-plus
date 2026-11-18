@@ -60,3 +60,8 @@ on RoadRunner separated the causes:
 - Throughput: about 40 agent steps/s per run with one update per step, three runs in parallel (about 60 for a
   single run). GPU utilisation stays low, and removing per-update GPU syncs did not change throughput, so the
   learner is bound by other per-update CPU overhead. Profile and fix before M2's real-time loop.
+- Profiled after M0 (single run, Freeway, 3000 train steps): 18.5 ms per agent step before, 16.5 ms after two fixes,
+  batched actor weight loads (one transfer per device and dtype instead of `load_state_dict`) and a sum tree update
+  without per-level sorting. Of the rest, about 11 ms is the update itself (sampling, targets, optimizer step: many
+  small GPU ops); `torch.compile` or CUDA graphs are the next lever if M2 needs more. With the step-locked HK clock,
+  learning no longer competes with real time (08 §4.4), so this is not blocking.

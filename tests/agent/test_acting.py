@@ -136,6 +136,30 @@ def test_weight_sync_reaches_the_actor():
         assert torch.equal(a, b), k
 
 
+@pytest.mark.parametrize("source", ["cpu", "cuda"])
+def test_repeated_weight_loads_use_the_fast_copy(source):
+    """After the first load the actor copies into its own tensors (grouped transfers), also across devices."""
+    if source == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    model = make_model()
+    plan = plan_acting(RECORD, {"frames": StackFrames(4)}, model, model.acting, (("pred", "q"),))
+    actor = Actor(model, plan, Greedy(), ACTION_SPEC)
+    sync = LocalWeightSync(model.acting)
+    learner = model.to(source)  # planning materialised it; the actor holds its own copy
+    for version in range(3):
+        with torch.no_grad():
+            for p in learner.parameters():
+                p.normal_()
+        sync.publish(learner, version=version)
+        packet = sync.poll()
+        assert packet is not None
+        actor.load_weights(packet)
+        mine = actor.model.state_dict()
+        for k, v in packet.state.items():
+            assert torch.equal(mine[k], v.cpu()), k
+    assert actor._targets is not None  # the fast path was taken after the first load
+
+
 def test_actor_modes_control_noise():
     model = make_model()
     plan = plan_acting(RECORD, {"frames": StackFrames(4)}, model, model.acting, (("pred", "q"),))

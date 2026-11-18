@@ -42,8 +42,9 @@ class SumTree:
         last = torch.full(slots.shape, -1, dtype=torch.long).scatter_reduce(0, inverse, order, "amax")
         node = slots + self._size
         self.tree[node] = weight[last]
+        # Parents may repeat; every write of a repeated parent stores the same sum, so no dedup is needed.
         for _ in range(self._depth):
-            node = torch.unique(node // 2)
+            node = node // 2
             self.tree[node] = self.tree[2 * node] + self.tree[2 * node + 1]
 
     def find(self, mass: Tensor) -> Tensor:

@@ -161,8 +161,8 @@ Dispatch and consumption are different events: `XInputPadSink` and `ForegroundKe
 
 | Backend | Mechanism | Background-safe | Axes | Status |
 |---|---|---|---|---|
-| `XInputPadSink` | Virtual Xbox 360 pad through `vgamepad` (ViGEmBus) | Yes, if HK reads XInput unfocused | Yes | v1, pending M0 |
-| `ModSocketSink` | Helper mod inside the game receives timelines over a local socket and feeds them to the game's input layer (08 §4.1) | Yes, independent of focus | Yes | v1, preferred if M0 passes |
+| `XInputPadSink` | Virtual Xbox 360 pad through `vgamepad` (ViGEmBus) | Yes, if HK reads XInput unfocused | Yes | Deferred: not measured in M0 (driver not installed; the mod route passed) |
+| `ModSocketSink` | Helper mod inside the game receives timelines over a local socket and feeds them to the game's input layer (08 §4.1) | Yes, independent of focus | Yes | **v1 default** (M0 passed) |
 | `ForegroundKeyboardSink` | Scancode `SendInput` | **No** | No | Opt-in only: requires `allow_foreground: true`; refuses to submit when the game window is not foreground, so it can never type into another app |
 | `NullSink` | Discards | Yes | Yes | Dry runs, replay env, tests |
 
