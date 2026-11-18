@@ -12,6 +12,7 @@ dependencies = [
     "hydra-core",
     "hydra-zen",
     "numpy",
+    "imageio-ffmpeg>=0.8.1",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "tensorboard",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": ["run", "tensorboard", "--logdir", "outputs", "--port", "6006"],
+      "port": 6006
+    }
+  ]
+}

@@ -18,12 +18,13 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
 from ..agent.model import Model, keyed
+from ..core import keys as K
 from ..core.counters import Counters
 from ..core.events import EventBus
 from ..core.learning import StageKind
 from ..core.patches import AppliedPatch, PatchContext, apply_tricks, schema_subtrees
 from ..core.pipeline import StepEntry
-from ..core.registry import Registry
+from ..core.registry import Registry, import_path
 from ..core.specs import Composite
 from ..data.replay import ReplayBuffer
 from .collector import CollectTarget, record_spec
@@ -126,8 +127,16 @@ def _check_fields(obj: Callable[..., Any], fields: set[str], where: str) -> None
 
 
 def _make(node: Any, **inject: Any) -> Any:
-    """Instantiate a resolved node; ``inject`` fills constructor arguments the config does not set."""
+    """Instantiate a resolved node; ``inject`` fills constructor arguments the config does not set and the
+    target accepts (others are skipped, so e.g. a sink that does not take ``buffer`` is not given one)."""
     node = {k: v for k, v in node.items() if k not in STEP_FIELDS + MODULE_FIELDS}
+    if inject:
+        try:
+            params = inspect.signature(import_path(node["_target_"])).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is not None and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            inject = {k: v for k, v in inject.items() if k in params and k not in node}
     if not inject:
         return instantiate(node, _convert_="all")
     # injected objects bypass Hydra, which would convert dataclass instances into configs
@@ -157,6 +166,7 @@ def build_run(
     *,
     device: str | None = None,
     events: EventBus | None = None,
+    output_dir: str | None = None,
 ) -> Build:
     raw = cfg if isinstance(cfg, dict) else OmegaConf.to_container(cfg, resolve=False)
     assert isinstance(raw, dict)
@@ -184,13 +194,14 @@ def build_run(
         resolve_targets({"actor": {"selector": node}}, registry)
         selectors[name] = _make(node)
     spec = record_spec(env.record_spec, env.action_spec, selectors.values())
+    stored = replay_spec(spec, _resolved(d, "buffer") or {})
     source_specs = {}
     for pname in d.get("algo", {}).get("programs", {}) or {}:
         src = _resolved(d, f"algo.programs.{pname}.source")
         describe = getattr(registry.resolve(src["_target_"], "data_source"), "describe", None)
         if describe is None:
             raise BuildError(f"algo.programs.{pname}.source: {src['_target_']} has no describe() (07 §2)")
-        source_specs[pname] = describe(src, spec, source_specs)
+        source_specs[pname] = describe(src, stored, source_specs)
 
     # 5. remaining patches, every condition available; they may not change what step 4 described
     ctx.env_spec, ctx.source_specs = env.record_spec, source_specs
@@ -218,8 +229,12 @@ def build_run(
     dev = _device(device or run.get("device", "auto"))
     counters = Counters()
     model = _build_model(resolved.get("model", {}))
-    buffer = _build_buffer(resolved.get("buffer", {}), spec, seed=run.get("seed"))
-    sinks = {n: _make(node, buffer=buffer) for n, node in (resolved.get("sinks") or {}).items() if node is not None}
+    buffer = _build_buffer(resolved.get("buffer", {}), stored, seed=run.get("seed"))
+    sinks = {
+        n: _make(node, buffer=buffer, output_dir=output_dir)
+        for n, node in (resolved.get("sinks") or {}).items()
+        if node is not None
+    }
     programs = {
         pname: _build_program(pname, pnode, buffer, registry)
         for pname, pnode in (resolved.get("algo", {}).get("programs") or {}).items()
@@ -250,6 +265,7 @@ def build_run(
         phase_selectors=[s for n, s in selectors.items() if n != "actor"],
     )
     schedule = _build_schedule(resolved.get("schedule", {}), selectors)
+    runner.driver.health_every_s = float(run.get("health_every_s", 60.0))
     runner.driver.validate(schedule, env.can_park)
     return Build(resolved, runner, schedule, algorithm, spec, applied)
 
@@ -266,6 +282,14 @@ def _build_model(node: Mapping) -> Model:
         return Model(blocks, acting=node.get("acting", []))
     except ValueError as e:
         raise BuildError(f"model: {e}") from e
+
+
+def replay_spec(spec: Composite, node: Mapping) -> Composite:
+    """Replay stores the record spec minus ``buffer.exclude`` (default ``[extra]``: debug data)."""
+    for k in node.get("exclude", ["extra"]) or []:
+        if K.as_key(k) in spec:
+            spec = spec.delete(k)
+    return spec
 
 
 def _build_buffer(node: Mapping, spec: Composite, seed: int | None) -> ReplayBuffer:

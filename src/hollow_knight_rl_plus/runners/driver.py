@@ -30,11 +30,18 @@ def episode_metrics(prefix: str, episodes: list[EpisodeSummary]) -> dict[str, fl
     if not episodes:
         return {}
     n = len(episodes)
-    return {
+    out = {
         f"{prefix}/return": sum(e.return_ for e in episodes) / n,
         f"{prefix}/length": sum(e.length for e in episodes) / n,
         f"{prefix}/episodes": float(n),
+        f"{prefix}/valid": sum(e.valid for e in episodes) / n,
     }
+    # numeric extras the env reports per episode (e.g. win, reward/<term>, end/<reason>): mean over episodes,
+    # counting episodes that did not report a key as 0
+    extras = sorted({k for e in episodes for k, v in e.extra.items() if isinstance(v, (int, float))})
+    for k in extras:
+        out[f"{prefix}/{k}"] = sum(float(e.extra.get(k, 0.0)) for e in episodes) / n
+    return out
 
 
 class SyncDriver:
@@ -89,8 +96,21 @@ class SyncDriver:
             self._run_phase(phase, collector, learner, report)
             self.events.emit("phase_end", self.counters.snapshot(), phase=phase.name)
         report.wall_s = time.monotonic() - start
+        report.metrics["run/wall_h"] = report.wall_s / 3600
         self.events.emit("run_end", self.counters.snapshot(), metrics=dict(report.metrics))
         return report
+
+    health_every_s: float = 60.0
+    _last_health: float = 0.0
+
+    def _env_health(self, collector: Collector) -> dict[str, float]:
+        """The env's own health summary (``run_info``, optional), at most every ``health_every_s``."""
+        info = getattr(collector.env, "run_info", None)
+        now = time.monotonic()
+        if info is None or now - self._last_health < self.health_every_s:
+            return {}
+        self._last_health = now
+        return {f"env/{k}": float(v) for k, v in info().items()}
 
     def _run_phase(self, phase: Phase, collector: Collector, learner: Learner, report: RunReport) -> None:
         until = condition(phase.until)
@@ -110,6 +130,7 @@ class SyncDriver:
                     got = collector.collect(phase.collect.target, phase.collect.sinks)
                     steps = got.steps
                     metrics.update(episode_metrics(phase.collect.mode, got.episodes))
+                    metrics.update(self._env_health(collector))
                     phase_episodes += got.episodes
                     for ep in got.episodes:
                         self.events.emit("episode_end", self.counters.snapshot(), summary=ep)
@@ -140,10 +161,9 @@ class SyncDriver:
                     report.history.append(row)
                     self.events.emit("metrics", snap, metrics=row, phase=phase.name)
             if phase_episodes:  # phase-level summary, e.g. eval/return_mean over every eval episode
-                summary = {
-                    f"{phase.name}/return_mean": sum(e.return_ for e in phase_episodes) / len(phase_episodes),
-                    f"{phase.name}/episodes": float(len(phase_episodes)),
-                }
+                means = episode_metrics(phase.name, phase_episodes)
+                summary = {f"{k}_mean": v for k, v in means.items() if k != f"{phase.name}/episodes"}
+                summary[f"{phase.name}/episodes"] = float(len(phase_episodes))
                 report.metrics.update(summary)
                 self.events.emit("metrics", self.counters.snapshot(), metrics=summary, phase=phase.name)
         finally:

@@ -179,6 +179,33 @@ def test_actor_modes_control_noise():
         actor.set_mode("explore")
 
 
+def test_exploration_is_its_own_switch_not_the_training_flag():
+    """NoisyNet exploration is inference with noise: the actor stays in eval() (so normalisation and dropout behave
+    as at inference) in both modes, and only evaluation turns noise off. The learner trains with noise on."""
+    from hollow_knight_rl_plus.nn.layers import NoisyLinear
+
+    model = make_model()
+    plan = plan_acting(RECORD, {"frames": StackFrames(4)}, model, model.acting, (("pred", "q"),))
+    actor = Actor(model, plan, Greedy(), ACTION_SPEC)
+    rec = synthetic_episode(1, 2, torch.Generator().manual_seed(0))[0:1]
+    actor.act(rec, snap())  # materialise lazy layers
+    noisy = [m for m in actor.model.modules() if isinstance(m, NoisyLinear)]
+    assert noisy
+    for mode, on in (("train", True), ("eval", False), ("train", True)):
+        actor.set_mode(mode)
+        assert not any(m.training for m in actor.model.modules()), mode  # inference in both modes
+        assert all(m.explore is on for m in noisy), mode
+
+    layer = NoisyLinear(4, 3)
+    x = torch.randn(2, 4)
+    layer.eval()  # eval() alone does not remove the noise
+    assert not torch.allclose(layer(x), torch.nn.functional.linear(x, layer.weight_mu, layer.bias_mu))
+    layer.explore = False
+    layer.train()  # nor does train() add it back
+    assert torch.allclose(layer(x), torch.nn.functional.linear(x, layer.weight_mu, layer.bias_mu))
+    assert all(m.explore for m in model.modules() if isinstance(m, NoisyLinear))  # the learner's copy is untouched
+
+
 def test_privileged_meta_is_respected_for_selector_inputs():
     model = make_model()
     spec = RECORD.set("mask/action", Unbounded((A,), torch.bool, meta=Meta(privileged=True)))

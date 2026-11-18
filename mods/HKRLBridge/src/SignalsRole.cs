@@ -49,6 +49,7 @@ namespace HKRLBridge
 
         internal static void Publish()
         {
+            Death.Alive();
             if (_every <= 0 || !Bridge.Roles.Contains("signals") || !Bridge.Server.Connected) return;
             int f = Time.frameCount;
             if (f == _lastFrame || f % _every != 0) return;
@@ -109,6 +110,29 @@ namespace HKRLBridge
         private static void OnScene(Scene from, Scene to) => Bridge.Event("scene", new JObject { ["scene"] = to.name });
     }
 
+    /// <summary>
+    /// One <c>hero_died</c> event per life. Godhome boss fights never call <c>HeroController.Die</c>: the
+    /// fatal hit leaves health at 0 and the game returns the hero from the dream (M2 finding), so the event
+    /// is sent when a hit leaves no health, and from <c>Die</c> where the game does call it.
+    /// </summary>
+    internal static class Death
+    {
+        private static bool _sent;
+
+        internal static void Died(string cause)
+        {
+            if (_sent) return;
+            _sent = true;
+            Bridge.Event("hero_died", new JObject { ["cause"] = cause });
+        }
+
+        internal static void Alive()
+        {
+            var pd = PlayerData.instance;
+            if (_sent && pd != null && pd.health > 0) _sent = false;
+        }
+    }
+
     [HarmonyPatch(typeof(HeroController), nameof(HeroController.TakeDamage))]
     internal static class HeroTakeDamagePatch
     {
@@ -124,13 +148,14 @@ namespace HKRLBridge
             if (pd == null) return;
             int lost = __state - (pd.health + pd.healthBlue);
             if (lost > 0) Bridge.Event("hero_damaged", new JObject { ["amount"] = lost, ["hp"] = pd.health, ["hp_blue"] = pd.healthBlue });
+            if (lost > 0 && pd.health + pd.healthBlue <= 0) Death.Died("damage");
         }
     }
 
     [HarmonyPatch(typeof(HeroController), "Die")]
     internal static class HeroDiePatch
     {
-        private static void Prefix() => Bridge.Event("hero_died");
+        private static void Prefix() => Death.Died("die");
     }
 
     [HarmonyPatch(typeof(HealthManager), "TakeDamage")]

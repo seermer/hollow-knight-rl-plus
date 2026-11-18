@@ -98,6 +98,7 @@ class Actor:
     ) -> None:
         self.model = copy.deepcopy(model).to(device).eval()
         self.model.requires_grad_(False)
+        self.model.set_exploration(False)  # matches the initial mode, "eval"
         self.plan, self.selector, self.action_spec = plan, selector, action_spec
         self.device = torch.device(device)
         self.modules = self.model.acting
@@ -113,11 +114,12 @@ class Actor:
 
     def set_mode(self, mode: str) -> None:
         """``train``: noisy layers active and resampled every step (NoisyNet exploration);
-        ``eval``: mean weights."""
+        ``eval``: mean weights. Acting is inference either way, so the model stays in ``eval()`` (normalisation,
+        dropout); only the exploration switch changes."""
         if mode not in ("train", "eval"):
             raise ValueError(f"unknown actor mode {mode!r}")
         self.mode = mode
-        self.model.train(mode == "train")
+        self.model.set_exploration(mode == "train")
 
     def set_selector(self, selector: ActionSelector) -> None:
         """Switch selectors (e.g. per phase). The history was planned for the run's selectors, so a selector

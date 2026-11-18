@@ -34,6 +34,12 @@ class FakeMod:
 
     def _serve(self):
         self.conn, _ = self.srv.accept()
+        try:
+            self._loop()
+        except OSError:  # a test closed the connection on purpose
+            pass
+
+    def _loop(self):
         stamp = {"frame": 7, "qpc": time.perf_counter(), "ut": 1.0}
         while (m := self._recv()) is not None:
             self.received.append(m)

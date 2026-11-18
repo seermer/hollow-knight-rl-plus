@@ -1,0 +1,12 @@
+# Hollow Knight: warm up, then one update per step in step-locked mode; evaluate in realtime at the end.
+phases:
+  - name: warmup
+    until: {env_steps: 2000}
+    collect: {selector: {_target_: Uniform}, target: {steps: 100}}
+  - name: train
+    until: {env_steps: 100000}
+    collect: {mode: train, target: {steps: 1}}
+    learn: {trigger: every_k_steps, ratio: 1.0}
+  - name: eval
+    until: {phase.episodes: 10}
+    collect: {mode: eval, sinks: [episodes], tags: [eval], target: {episodes: 1}}   # saved to episode files, not replayed

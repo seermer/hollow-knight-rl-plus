@@ -32,9 +32,9 @@ namespace HKRLBridge
             if (string.IsNullOrEmpty(saveDir)) saveDir = Path.Combine(Paths.BepInExRootPath, "hkrl_saves");
             if (isolate) SaveIsolation.Enable(saveDir);
 
-            FocusReturn.Configure();
             new Harmony(Guid).PatchAll(typeof(Plugin).Assembly);
             Bridge.Start(port);
+            FrameMarker.Create();
             Log.LogInfo($"{Name} {Version} listening on 127.0.0.1:{port}; saves {(isolate ? saveDir : "not isolated")}");
         }
     }

@@ -13,7 +13,7 @@ from torch import nn
 
 from ..core.keys import Key, as_key
 from ..core.specs import Composite, Meta, Unbounded
-from ..nn.layers import reset_noise
+from ..nn.layers import reset_noise, set_exploration
 
 
 def keyed(module: nn.Module, in_keys: Sequence[Key], out_keys: Sequence[Key]) -> TensorDictModule:
@@ -52,6 +52,10 @@ class Model(nn.Module):
     def reset_noise(self, names: Sequence[str] | None = None) -> None:
         for n in names or list(self.blocks):
             reset_noise(self._block(n))
+
+    def set_exploration(self, on: bool, names: Sequence[str] | None = None) -> None:
+        for n in names or list(self.blocks):
+            set_exploration(self._block(n), on)
 
     def io(self, names: Sequence[str]) -> tuple[list[tuple[str, ...]], list[tuple[str, ...]]]:
         """Keys ``names`` read from outside (in order of first use) and keys they write."""

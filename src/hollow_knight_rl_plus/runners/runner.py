@@ -67,6 +67,10 @@ class Runner:
         self.collector.open()
         try:
             self.learner.publish_weights()  # version 0 before the first collection (04 §4.2)
-            return self.driver.run(schedule, self.collector, self.learner)
+            report = self.driver.run(schedule, self.collector, self.learner)
+            info = getattr(self.collector.env, "run_info", None)  # optional env health summary
+            if info is not None:
+                report.metrics.update({f"env/{k}": float(v) for k, v in info().items()})
+            return report
         finally:
             self.collector.close()

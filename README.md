@@ -12,7 +12,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12. CUDA wheels come from
 `pyproject.toml`).
 
 ```bash
-uv sync
+uv sync                          # add --extra hk --extra tb for Hollow Knight and the live dashboard
 ```
 
 ## Commands
@@ -23,16 +23,34 @@ uv run hkrl check                                  # compose, patch and validate
 uv run hkrl train                                  # Rainbow on the mock env (minutes)
 uv run hkrl train +trick=[drq]                     # with a trick
 uv run hkrl train +experiment=atari_sanity env.game=Freeway   # data-efficient Rainbow, Atari 100k
+uv run hkrl train +experiment=hk_hornet +acceptance=hk_m2       # Hollow Knight: Hornet, with M2 acceptance checks
 ```
 
 Any config value can be overridden on the command line (Hydra syntax). Runs write `metrics.csv`,
-`resolved.yaml` and `result.json` to their output directory.
+`resolved.yaml` and `result.json` to their output directory (`outputs/<date>/<time>/`).
+
+## Watching a run
+
+- **Live dashboard:** `uv run tensorboard --logdir outputs`, then open http://localhost:6006. Charts update about
+  every 10 s, with environment steps on the x-axis: `episode/train/*` and `episode/eval/*` have one point per
+  episode (return, length, `win`, `boss_hp_frac`, reward per term, `end/<reason>`); `env/*` is the game's
+  health once a minute (decisions per second per clock, resets, faults, game restarts); `main/*` is learning
+  (loss, gradient norm).
+- **Terminal:** a progress line every 30 s. **Files:** `metrics.csv` (every value), `episodes/epNNNNNNNN/`
+  (per episode: `obs-pixels.mkv`, what the agent saw as a lossless video any player opens; `records/`, what it did and got; `meta.json`), `result.json` at the end with the acceptance table.
+- **Stopping:** Ctrl+C in the run's terminal closes the game and restores its settings.
+
+While a Hollow Knight run trains, use the PC normally. The game window opens in front when it starts; move it back
+with Alt+Tab. After that it sits behind other windows and keyboard
+or mouse input never reaches it. Watching it in focus is fine; training then runs at about normal game speed
+(the display caps it) instead of about 3x. Do not minimise it: capture stops, the current episode is dropped as
+invalid, and the next reset restores the window. Keep the PC from sleeping.
 
 ## How a run is put together
 
 | Config group | What it chooses |
 |---|---|
-| `env` | `mock`, `atari` |
+| `env` | `mock`, `atari`, `hk` (Hollow Knight; the fight comes from `scenario`) |
 | `algo` | method presets: model, buffer, actor, programs of steps (`rainbow`) |
 | `schedule` | phases: warm-up, training with a replay ratio, evaluation (`smoke`, `tiny`, `atari100k`) |
 | `trick` | patches over presets (`drq`, `polyak`), enabled with `+trick=[a,b]` |

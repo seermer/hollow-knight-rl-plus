@@ -32,6 +32,9 @@ class EnvAdapter(Protocol):
     def health(self) -> EnvHealth: ...
     def close(self) -> None: ...
 
+    # Optional: ``episode_info() -> dict[str, float]`` is merged into ``EpisodeSummary.extra`` at episode end;
+    # ``set_mode("train" | "eval")`` is called with the actor's mode and takes effect at the next reset.
+
 
 @dataclass
 class EpisodeSummary:

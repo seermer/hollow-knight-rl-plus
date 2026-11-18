@@ -1,0 +1,57 @@
+# Hollow Knight through the helper mod (02, 08). Choose the fight with scenario=<name> (conf/scenario/).
+defaults:
+  - /scenario@scenario: hornet_1
+
+_target_: hk
+clock: step_locked          # training clock: step_locked | realtime
+eval_clock: realtime        # evaluation phases: realtime matches the unmodified game (08 §4.4); null = same
+fps: 60
+frames_per_step: 4          # 15 decisions per game second
+settle_s: 0.005             # step_locked: quiet time that marks the step's last frame; realtime: after consumption
+stale_policy: invalidate    # invalidate | repeat
+frame_timeout_s: 1.0
+ack_timeout_s: 2.0
+reset_attempts: 3
+launch: true                # start the game in its isolated setup; false = attach to a running one
+game_dir: null              # null = find the Steam install
+port: 47100
+window: [1280, 720]
+
+codec:
+  _target_: MacroDiscrete
+  macros:
+    - noop
+    - left
+    - right
+    - jump
+    - left+jump
+    - right+jump
+    - attack!
+    - left+attack!
+    - right+attack!
+    - up+attack!
+    - down+attack!
+    - jump+attack!
+    - dash!
+    - left+dash!
+    - right+dash!
+    - cast!
+    - left+cast!
+    - right+cast!
+
+obs:
+  _target_: PixelObs
+  size: [90, 160]
+  grayscale: true
+  crop: null
+  masks: []
+
+reward:                     # name: term; weights scale each term (02 §5.2)
+  dealt: {_target_: SignalDelta, key: signals/boss/hp_frac, weight: -10.0}   # 10 for the whole boss bar
+  taken: {_target_: SignalDelta, key: signals/hero/hp, weight: 0.5}          # -0.5 per mask lost
+  win: {_target_: EventBonus, key: events/boss_killed, weight: 5.0}
+
+termination:
+  death: {_target_: OnEvent, key: events/hero_died, reason: death}
+  win: {_target_: OnEvent, key: events/boss_killed, reason: win}
+  timeout: {_target_: StepLimit, max_steps: 3000, reason: timeout}   # 200 s of game time at 15 Hz

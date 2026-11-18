@@ -1,0 +1,5 @@
+# Hornet Protector in the Hall of Gods (attuned). Data, not code (02 §8).
+scene: GG_Hornet_1
+level: 0                    # 0 attuned, 1 ascended, 2 radiant
+save_slot: 1                # slot of the isolated save folder to load from the title screen
+timeout_s: 60

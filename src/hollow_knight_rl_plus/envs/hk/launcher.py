@@ -77,8 +77,6 @@ class GameLauncher:
             **os.environ,
             "HKRL_PORT": str(o.port),
             "HKRL_SAVE_DIR": str(self.layout.save_dir),
-            # The window that has focus now; the mod hands focus back to it once the game window opens.
-            "HKRL_RETURN_FOCUS": str(_user32.GetForegroundWindow() or 0),
             # What the Steam client sets for games it starts; without it the game relaunches itself through
             # Steam and loses these arguments. The Steam client must be running (ownership is still checked).
             "SteamAppId": STEAM_APP_ID,
@@ -133,7 +131,6 @@ class GameLauncher:
 
 
 HWND_BOTTOM, SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 1, 0x0001, 0x0002, 0x0010
-_user32.GetForegroundWindow.restype = wintypes.HWND
 _user32.SetWindowPos.argtypes = [
     wintypes.HWND,
     wintypes.HWND,
@@ -145,14 +142,21 @@ _user32.SetWindowPos.argtypes = [
 ]
 
 
-def find_window(pid: int) -> int | None:
+def find_window(pid: int | None = None, title: str = "Hollow Knight") -> int | None:
+    """The game's Unity window: of process ``pid``, or (``pid=None``) the first one titled ``title``."""
     found: list[int] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def cb(hwnd, _):
         owner = wintypes.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and _user32.IsWindowVisible(hwnd):
+        if pid is None:
+            text = ctypes.create_unicode_buffer(128)
+            _user32.GetWindowTextW(hwnd, text, 128)
+            mine = text.value == title
+        else:
+            mine = owner.value == pid
+        if mine and _user32.IsWindowVisible(hwnd):
             cls = ctypes.create_unicode_buffer(64)
             _user32.GetClassNameW(hwnd, cls, 64)
             if cls.value == "UnityWndClass":
@@ -162,6 +166,13 @@ def find_window(pid: int) -> int | None:
 
     _user32.EnumWindows(cb, 0)
     return found[0] if found else None
+
+
+def restore_in_background(hwnd: int) -> None:
+    """Un-minimises the window without activating it, then puts it at the bottom of the z-order."""
+    if _user32.IsIconic(hwnd):
+        _user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+    _user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 
 def log_tail(layout: Layout, n: int = 40) -> str:

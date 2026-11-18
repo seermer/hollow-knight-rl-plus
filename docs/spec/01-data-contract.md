@@ -28,7 +28,7 @@ Key = str | tuple[str, ...]          # normalised to tuple[str, ...] internally
 | `behavior/*` | actor | Whatever the acting policy emitted that learning may need: `log_prob`, `value`, `epsilon`, `policy_version`, distribution params |
 | `state/*` | actor | Recurrent state *before* this step (optional; stored when a method needs stored-state replay) |
 | `next_state/*` | model core modules | Recurrent state *after* this step; the actor copies it to `state/*` for the next step (04 §1.1) |
-| `mask/*` | env, sampler, prepare steps | Masks: `mask/action` (legal actions at this record); `mask/observed` (the window element is a real record, not padding); `mask/frame` (the record's archived frame exists, §4.3); `mask/valid_action` (the record's action is real, false on final records); and `mask/loss/<step>` (whether this position may contribute to losses; one leaf per prepare step that restricts positions, §4.2) |
+| `mask/*` | env, sampler, prepare steps | Masks: `mask/action` (legal actions at this record); `mask/observed` (the window element is a real record, not padding); `mask/valid_action` (the record's action is real, false on final records); and `mask/loss/<step>` (whether this position may contribute to losses; one leaf per prepare step that restricts positions, §4.2) |
 | `info/*` | sampler, buffer, after steps | Sampling metadata: `info/index` (storage index per element, `−1` for padding), `info/priority_weight`; `info/priority` (new priorities sent to `DataSource.feedback`) |
 | `pred/*` | model modules | Module outputs during learning (`pred/q`, `pred/logits`, `pred/value`, `pred/latent`) |
 | `bootstrap/*` | prepare steps | Per-transition quantities that value targets consume (§4.2): `bootstrap/reward` (discounted reward sum up to the bootstrap point), `bootstrap/discount` (factor applied to the bootstrap value, 0 after termination), `bootstrap/offset` (index distance to the bootstrap observation) |
@@ -154,7 +154,7 @@ Each prepare step that restricts positions writes its own leaf `mask/loss/<step 
 
 ### 4.3 Missing data inside an episode
 
-Records keep their original `t` everywhere: in replay, in episode files and when datasets are materialised. Records are never dropped from the middle of an episode to close a gap, because joining the surviving neighbours would manufacture transitions between non-adjacent decisions. A record whose archived frame is missing (03 §4.1) is kept with `mask/frame = False`; a stale record (02 §2.1) has `time/stale = True`. Any position whose reach (§5) includes a record lacking a key the step needs, or a stale observation, gets `mask/loss = False`, and samplers do not anchor trained positions there.
+Records keep their original `t` everywhere: in replay, in episode files and when datasets are materialised. Records are never dropped from the middle of an episode to close a gap, because joining the surviving neighbours would manufacture transitions between non-adjacent decisions. A stale record (02 §2.1) has `time/stale = True`. Any position whose reach (§5) includes a record lacking a key the step needs, or a stale observation, gets `mask/loss = False`, and samplers do not anchor trained positions there.
 
 ### 4.4 Invalid records
 

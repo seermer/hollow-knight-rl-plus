@@ -11,7 +11,10 @@ run:
   allow_privileged_acting: false
   tags: []
   log_every_s: 30
+  tensorboard: true           # live dashboard under <run dir>/tb (needs the tb extra)
+  health_every_s: 60          # how often the env's health (env/*) is reported during the run
   plugins: []                 # output only: filled by the CLI (09 §3.1)
 
 env_info: {}                  # output only: derived from the env's specs during the build (07 §2)
+acceptance: {checks: {}}      # thresholds on final metrics, e.g. +acceptance=hk_m2
 trick: {}

@@ -114,6 +114,9 @@ class Collector:
 
     def set_actor_mode(self, mode: Literal["train", "eval"]) -> None:
         self.actor.set_mode(mode)
+        hook = getattr(self.env, "set_mode", None)  # optional: e.g. a different clock for evaluation
+        if hook is not None:
+            hook(mode)
 
     # --- records ------------------------------------------------------------
     def _conform(self, rec: TensorDict) -> TensorDict:
@@ -226,11 +229,13 @@ class Collector:
             final.set((*K.ACTION, *K.as_key(k)), v)
         final.set(K.BEHAVIOR_POLICY_VERSION, torch.full(final.batch_size, self.actor.policy_version))
         self._write(final, sinks)
+        info = getattr(self.env, "episode_info", None)  # optional env extras (wins, reward per term, ...)
         summary = self._summary(
             terminated=bool(final.get(K.TERMINATED).any()),
             truncated=bool(final.get(K.TRUNCATED).any()),
             valid=bool(final.get(K.VALID).all()),
             invalid_from_t=invalid_from_t,
+            extra=dict(info()) if info is not None else None,
         )
         for sink in self._episode["sinks"]:
             sink.end_episode(summary)

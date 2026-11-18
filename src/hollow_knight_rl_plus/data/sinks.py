@@ -25,12 +25,15 @@ class BufferSink:
         if commit not in ("episode", "step"):
             raise ValueError(f"unknown commit mode {commit!r}")
         self.buffer, self.commit = buffer, commit
+        self._keys = [k for k, _ in buffer.spec.leaves()]  # what the buffer stores (it may exclude e.g. extra/*)
         self._staged: dict[int, list[TensorDict]] = {}
         self._invalid_from: dict[int, int] = {}
         self._indices: OrderedDict[int, list[torch.Tensor]] = OrderedDict()  # step mode: recent episodes
         self._remember = remember
 
     def write(self, record: TensorDict) -> None:
+        if len(self._keys) != len(record.keys(include_nested=True, leaves_only=True)):
+            record = record.select(*self._keys)
         eid = int(record.get(K.EPISODE_ID).reshape(-1)[0])
         if self.commit == "episode":
             self._staged.setdefault(eid, []).append(record)

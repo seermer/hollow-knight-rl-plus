@@ -23,6 +23,7 @@ from ..core.pipeline import PipelineError
 from ..core.registry import RegistryError
 from ..runners.build import Build, BuildError, build_run
 from ..runners.driver import ScheduleError
+from ..runtime import acceptance
 from ..runtime.logging import MetricsLogger
 
 CONFIG_MODULE = "hollow_knight_rl_plus.conf"
@@ -114,11 +115,25 @@ def train(cfg: DictConfig, output_dir: str | Path | None = None) -> dict:
     cfg = _prepare(cfg)
     out = Path(output_dir) if output_dir is not None else None
     every = float(cfg.run.get("log_every_s", 30))
-    events = EventBus({"log": MetricsLogger(out / "metrics.csv" if out else None, every_s=every)})
-    build = build_run(cfg, plugins.registry(), events=events)
+    hooks: dict = {"log": MetricsLogger(out / "metrics.csv" if out else None, every_s=every, echo=log.info)}
+    if out is not None and cfg.run.get("tensorboard", True):
+        try:
+            from ..runtime.tensorboard import TensorBoardLogger
+
+            hooks["tensorboard"] = TensorBoardLogger(out / "tb")
+            log.info("live dashboard: tensorboard --logdir %s", out.parent.parent)
+        except ImportError:
+            log.warning("tensorboard is not installed (uv sync --extra tb); no live dashboard")
+    events = EventBus(hooks)
+    build = build_run(cfg, plugins.registry(), events=events, output_dir=str(out) if out else None)
     log.info("\n%s", summary(build))
     report = build.runner.run(build.schedule)
-    result = {"metrics": report.metrics, "wall_s": report.wall_s}
+    result: dict = {"metrics": report.metrics, "wall_s": report.wall_s}
+    checks = (cfg.get("acceptance") or {}).get("checks") or {}
+    if checks:
+        results = acceptance.evaluate(report.metrics, OmegaConf.to_container(checks, resolve=True))
+        result["acceptance"] = {"passed": all(r["passed"] for r in results), "checks": results}
+        log.info("acceptance:\n%s", acceptance.table(results))
     if out is not None:
         (out / "result.json").write_text(json.dumps(result, indent=2))
         (out / "resolved.yaml").write_text(OmegaConf.to_yaml(OmegaConf.create(build.config)))

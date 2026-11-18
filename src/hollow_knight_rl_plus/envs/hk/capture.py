@@ -38,6 +38,46 @@ class FrameTimeout(TimeoutError):
     pass
 
 
+@dataclass(frozen=True)
+class FrameMarker:
+    """The helper mod's frame counter drawn into the bottom-right corner (mods/HKRLBridge/src/FrameMarker.cs):
+    a white and a black guard cell, then ``bits`` cells of ``frameCount mod 2**bits``, most significant first."""
+
+    cell: int = 4
+    bits: int = 16
+
+    @property
+    def width(self) -> int:
+        return (self.bits + 2) * self.cell
+
+    def read(self, pixels: np.ndarray) -> int | None:
+        """The counter in a client-area frame (BGRA/BGR/gray), or None if the guards do not match."""
+        h, w = pixels.shape[:2]
+        if h < self.cell or w < self.width:
+            return None
+        y = h - self.cell // 2 - 1
+        xs = w - self.width + self.cell // 2 + self.cell * np.arange(self.bits + 2)
+        row = pixels[y, xs]
+        lum = row[:, :3].mean(axis=1) if row.ndim == 2 else row.astype(np.float32)
+        on = lum > 128
+        if not on[0] or on[1] or np.any((lum > 64) & (lum < 192)):
+            return None
+        value = 0
+        for b in on[2:]:
+            value = (value << 1) | int(b)
+        return value
+
+    def blank(self, pixels: np.ndarray) -> None:
+        """Paints the marker black in place, so observations do not contain it."""
+        pixels[-self.cell :, -self.width :] = 0
+
+    def unwrap(self, value: int, near: int) -> int:
+        """The full frame number with these low bits that is closest to ``near``."""
+        span = 1 << self.bits
+        base = near - (near % span) + value
+        return min((base - span, base, base + span), key=lambda f: abs(f - near))
+
+
 class WgcFrameSource:
     """Delivers frames of one window. ``next_after`` implements the eligibility rule of 02 §2.1."""
 
@@ -113,12 +153,13 @@ class WgcFrameSource:
             return self._latest
 
     def next_after(self, prev_index: int, t_min: float = 0.0, timeout: float = 1.0) -> CapturedFrame:
-        """First frame with index > prev_index and t_capture >= t_min (02 §2.1)."""
+        """First frame with index > prev_index that reached Python at or after t_min (02 §2.1). Arrival, not
+        WGC's own timestamp, is the capture time: M0 measured the WGC stamp about 5 ms after arrival."""
         deadline = time.perf_counter() + timeout
         with self._cv:
             while True:
                 f = self._latest
-                if f is not None and f.index > prev_index and f.t_capture >= t_min:
+                if f is not None and f.index > prev_index and f.t_arrival >= t_min:
                     return f
                 if self._closed:
                     raise FrameTimeout("capture session closed")
@@ -126,6 +167,21 @@ class WgcFrameSource:
                 if left <= 0:
                     raise FrameTimeout(f"no frame after #{prev_index} with t >= {t_min:.4f} within {timeout}s")
                 self._cv.wait(left)
+
+    def settled(self, prev_index: int, quiet_s: float, timeout: float = 1.0) -> CapturedFrame:
+        """The newest frame after prev_index once no newer one has arrived for ``quiet_s``. For a game that has
+        stopped presenting (step-locked, held in its frame gate) this is the last frame it rendered: frames
+        of a step reach Python in order, a few milliseconds after they are presented."""
+        deadline = time.perf_counter() + timeout
+        f = self.next_after(prev_index, timeout=timeout)
+        while True:
+            left = deadline - time.perf_counter()
+            try:
+                f = self.next_after(f.index, timeout=min(quiet_s, max(left, 0.0)))
+            except FrameTimeout:
+                if self._closed:
+                    raise
+                return f
 
     def minimised(self) -> bool:
         return bool(_user32.IsIconic(self.hwnd))

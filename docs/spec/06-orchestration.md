@@ -93,7 +93,7 @@ GPU sharing: both drivers expose `learner_device_priority` and a cap on learner 
 
 ## 6. Events
 
-Events: `run_start/end`, `phase_start/end`, `episode_start/end`, `episode_invalidated`, `step` (sampled; not every step by default), `update_start/end`, `weights_published`, `eval_end`, `checkpoint`, `env_unhealthy`, `input_failure` (02 §2.1), `mod_recovery` (08 §6), `archive_degraded` (03 §4.1), `kill_switch`. The set is open: plugins may emit their own kinds, prefixed with the plugin name.
+Events: `run_start/end`, `phase_start/end`, `episode_start/end`, `episode_invalidated`, `step` (sampled; not every step by default), `update_start/end`, `weights_published`, `eval_end`, `checkpoint`, `env_unhealthy`, `input_failure` (02 §2.1), `mod_recovery` (08 §6), `kill_switch`. The set is open: plugins may emit their own kinds, prefixed with the plugin name.
 
 ```python
 class EventHook(Protocol):

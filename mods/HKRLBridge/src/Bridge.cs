@@ -96,7 +96,6 @@ namespace HKRLBridge
             {
                 HandleAll(Server.Drain());
                 CheckHeartbeat();
-                FocusReturn.Tick();
                 ResetRole.Tick();
                 TimeRole.AdvanceClock();      // timelines started this frame, here or in the gate, start at the same clock
                 TimeRole.Gate();             // may block (step-locked) while handling messages
@@ -179,6 +178,9 @@ namespace HKRLBridge
                 ["save_dir"] = SaveIsolation.Dir,
                 ["actions"] = new JArray(InputRole.KnownInputs()),
                 ["focused"] = Application.isFocused,
+                ["frame_marker"] = Opt.FrameMarker
+                    ? new JObject { ["cell"] = FrameMarker.Cell, ["bits"] = FrameMarker.Bits }
+                    : null,
             });
             Plugin.Log.LogInfo($"hello: roles [{string.Join(", ", Roles)}]");
         }
@@ -245,6 +247,7 @@ namespace HKRLBridge
         internal double RecoveryGraceS = 30.0;
         internal double MaxBlockS = 2.0;
         internal int RealtimeFps = 60;
+        internal bool FrameMarker;
 
         internal static Options From(JObject o)
         {
@@ -255,6 +258,7 @@ namespace HKRLBridge
             x.RecoveryGraceS = (double?)o["recovery_grace_s"] ?? x.RecoveryGraceS;
             x.MaxBlockS = (double?)o["max_block_s"] ?? x.MaxBlockS;
             x.RealtimeFps = (int?)o["realtime_fps"] ?? x.RealtimeFps;
+            x.FrameMarker = (bool?)o["frame_marker"] ?? x.FrameMarker;
             return x;
         }
     }

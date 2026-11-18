@@ -93,23 +93,19 @@ Updates already computed from records invalidated later are not undone; the coll
 
 Written by `EpisodeFileSink` (enabled by default), independent of what the algorithm keeps in its buffer.
 
-- One directory per episode: frames at an **archive resolution** (config; higher than any training resolution), plus a TensorDict memmap of all non-frame keys, plus `meta.json`.
+- One directory per episode: a TensorDict memmap of its records (the agent's actions, rewards and signals), the observations it saw as **lossless video** (H.264 `-qp 0`, bit-exact; grayscale or RGB; `video_keys`, default `obs/pixels`), plus `meta.json`. Measured in M2: 2.6x smaller than raw for 160x90 grayscale, 3x for 640x360 RGB, against 1.5x and 2.7x for lossless WebP per frame; and any video player can show an episode. There is no separate frame archive at a higher resolution: to understand an episode, what the agent saw is what matters, and full frames cost about 25 times the disk (M2: 38 GB in 2.5 h).
 - `meta.json`: `schema_version`, run id, scenario id and calibration version, codec and its config, input backend, clock settings, policy version range, git commit, resolved-config hash, outcome summary.
-- Frames stored losslessly (PNG/lossless video, config) or as uint8 memmap; the choice is behind an `FrameArchive` interface.
 
 ### 4.1 Resource budget
 
-Archiving must never slow the collection loop. `EpisodeFileSink.write` only enqueues; encoding and disk writes run on a separate worker (thread or process).
+Episode files must never slow the collection loop. `EpisodeFileSink.write` only enqueues; disk writes run on a separate worker.
 
 | Setting | Meaning |
 |---|---|
-| `queue.max_records`, `queue.max_bytes` | Bound on staged, unwritten data |
-| `on_full` | `drop_frames` (default: keep non-frame keys, drop archive frames for those records, record the gap), `downscale` (fall back to training resolution), `block` (only allowed when the clock is `step_locked` or the env is not real-time; build error otherwise) |
-| `retention` | `max_disk_gb` for the archive, `keep` rules (e.g. eval episodes, demos, wins, last N), and what is deleted first when over budget |
-| `min_free_gb` | Below this free space, frame archiving is suspended (non-frame keys still written) and an `archive_degraded` event is emitted |
-| On write error | The episode's archive is marked incomplete, an event is emitted, training continues |
-
-`meta.json` records `archive_complete` and the list of frame gaps, so datasets can skip or accept partial episodes. Queue depth, drops and write throughput are logged under `env/archive/*`.
+| `max_disk_gb` | Budget for the episode folder. Over it, the oldest episodes outside the last `keep_last` are deleted: unprotected ones first, then protected ones, so the budget always holds |
+| `keep_tags`, `keep_extra`, `keep_last` | Protected episodes (e.g. eval, wins) and the most recent N, deleted last or never |
+| `min_free_gb` | Below this free disk space, episodes are not written (counted as skipped) and a warning is logged |
+| On write error | The error is counted and logged, training continues |
 
 ## 5. Datasets
 
@@ -119,7 +115,7 @@ class Dataset(Protocol):
     def materialise(self, obs_pipeline: ObsPipeline, keys: tuple[Key, ...], storage: StorageConfig) -> Buffer: ...
 ```
 
-A dataset is a manifest over episode files. `materialise` re-runs the configured `ObsPipeline` on archived frames, so a dataset can be used at any resolution or crop. Episodes with frame gaps are materialised with every record and its original `t`; records without a frame get `mask/frame = False` and a placeholder observation, and the masking rule of 01 §4.3 keeps any computation that would need them out of losses. A manifest filter (`max_gap_fraction`) can exclude heavily degraded episodes instead. Filters (scenario, outcome, `valid`, policy version, demo vs agent) are manifest fields. Optional Minari export.
+A dataset is a manifest over episode files. `materialise` loads the stored records; an obs pipeline can only derive from the stored observations (e.g. a smaller size or a crop), not add detail they lack. Filters (scenario, outcome, `valid`, policy version, demo vs agent) are manifest fields. Optional Minari export.
 
 ## 6. Demonstrations
 

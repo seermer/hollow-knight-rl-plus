@@ -26,17 +26,28 @@ _loaded: list[dict[str, str]] = []
 def register(ctx: PluginContext) -> None:
     """Built-in components, by registry group (09 §3.3)."""
     from .agent import schedules, selectors
-    from .components import after, algorithm, forward, losses, optimize, prepare, targets
+    from .components import after, algorithm, forward, losses, optimize, prepare, reward, targets
+    from .data.episodes import EpisodeFileSink
     from .data.replay import AnchorSampler
     from .data.sinks import BufferSink
     from .data.sources import BufferSource
     from .envs.atari import atari
+    from .envs.base.codecs import MacroDiscrete
+    from .envs.base.obs import PixelObs
+    from .envs.hk.env import HKEnv
     from .envs.sim.mock import mock
     from .nn.encoders import ConvEncoder
     from .nn.heads import CategoricalQHead
 
     for obj in (atari, mock):
         ctx.component(obj, group="env")
+    ctx.component(HKEnv, group="env", name="hk")
+    ctx.component(MacroDiscrete, group="action_codec")
+    ctx.component(PixelObs, group="obs_pipeline")
+    for obj in (reward.SignalDelta, reward.EventBonus, reward.StepPenalty):
+        ctx.component(obj, group="reward_term")
+    for obj in (reward.OnEvent, reward.StepLimit):
+        ctx.component(obj, group="termination_rule")
     for obj in (ConvEncoder, CategoricalQHead):
         ctx.component(obj, group="module")
     ctx.component(prepare.StackFrames, group="step", provides=["obs/pixels"])
@@ -58,6 +69,7 @@ def register(ctx: PluginContext) -> None:
     ctx.component(algorithm.Program, group="program")
     ctx.component(BufferSource, group="data_source")
     ctx.component(BufferSink, group="step_sink")
+    ctx.component(EpisodeFileSink, group="step_sink")
     ctx.component(AnchorSampler, group="sampler")
     for obj in (selectors.Greedy, selectors.EpsilonGreedy, selectors.Uniform):
         ctx.component(obj, group="action_selector")

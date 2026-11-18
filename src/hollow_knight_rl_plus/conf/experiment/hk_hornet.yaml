@@ -1,0 +1,28 @@
+# @package _global_
+# M2: the M1 Rainbow preset on one Hollow Knight fight, step-locked for training, realtime for evaluation.
+# hkrl train +experiment=hk_hornet
+defaults:
+  - override /env: hk
+  - override /schedule: hk
+
+buffer:
+  capacity: 200000
+sinks:
+  replay: {commit: step}
+  episodes:                  # episode files (03 §4) under <run dir>/episodes
+    _target_: EpisodeFileSink
+    max_disk_gb: 20
+    min_free_gb: 10
+    keep_last: 50
+actor:
+  publish_every: 1
+algo:
+  programs:
+    main:
+      stages:
+        prepare:
+          nstep: {n: 10}
+        optimize:
+          optimizer: {lr: 1.0e-4}
+        after:
+          target: {every: 2000}

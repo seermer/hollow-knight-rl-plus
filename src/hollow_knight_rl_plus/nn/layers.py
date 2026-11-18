@@ -14,7 +14,9 @@ from torch.nn.parameter import UninitializedBuffer, UninitializedParameter
 class NoisyLinear(nn.Module):
     """Factorised-Gaussian noisy linear layer (Fortunato et al. 2018).
 
-    Noise is resampled only by ``reset_noise()``; in ``eval()`` mode the layer uses the mean weights.
+    Noise is resampled only by ``reset_noise()``. Whether it is applied follows the exploration switch
+    (``explore``, see ``set_exploration``), not ``self.training``: exploration acting runs in ``eval()`` mode with
+    noise on, and policy evaluation turns it off, so ``train()``/``eval()`` keep their usual meaning elsewhere.
     """
 
     weight_eps: Tensor
@@ -25,6 +27,7 @@ class NoisyLinear(nn.Module):
     def __init__(self, in_features: int, out_features: int, sigma0: float = 0.5, bias: bool = True) -> None:
         super().__init__()
         self.in_features, self.out_features, self.sigma0 = in_features, out_features, sigma0
+        self.explore = True
         self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
         self.weight_sigma = nn.Parameter(torch.empty(out_features, in_features))
         self.register_buffer("weight_eps", torch.zeros(out_features, in_features))
@@ -61,7 +64,7 @@ class NoisyLinear(nn.Module):
             self.bias_eps.copy_(eps_out)
 
     def forward(self, x: Tensor) -> Tensor:
-        if not self.training:
+        if not self.explore:
             return F.linear(x, self.weight_mu, self.bias_mu)
         w = self.weight_mu + self.weight_sigma * self.weight_eps
         b = None
@@ -110,6 +113,15 @@ def reset_noise(module: nn.Module) -> None:
     for m in module.modules():
         if isinstance(m, NoisyLinear) and not isinstance(m, LazyModuleMixin):
             m.reset_noise()
+
+
+def set_exploration(module: nn.Module, on: bool) -> None:
+    """The exploration switch, separate from ``train()``/``eval()``: on while exploring and learning, off for policy
+    evaluation. Any submodule with an ``explore`` attribute follows it (``NoisyLinear``, and any future layer whose
+    randomness exists for exploration)."""
+    for m in module.modules():
+        if hasattr(m, "explore"):
+            m.explore = on
 
 
 def linear(out_features: int, noisy: bool, sigma0: float = 0.5) -> nn.Module:

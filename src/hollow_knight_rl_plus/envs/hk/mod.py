@@ -154,8 +154,12 @@ class ModConnection:
         msg = dict(msg)
         msg.setdefault("id", next(self._ids))
         body = json.dumps(msg, separators=(",", ":")).encode()
-        with self._send_lock:
-            self._sock.sendall(struct.pack("<i", len(body)) + body)
+        try:
+            with self._send_lock:
+                self._sock.sendall(struct.pack("<i", len(body)) + body)
+        except OSError as e:  # the mod closed the connection
+            self._error = self._error or f"{type(e).__name__}: {e}"
+            raise ModError(f"send failed: {self._error}") from e
         return msg["id"]
 
     def reply(self, msg_id: int, timeout: float = 5.0) -> Message:

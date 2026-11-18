@@ -76,7 +76,6 @@ EXTRA: NormKey = ("extra",)
 # --- Leaves with fixed meaning ---------------------------------------------------
 MASK_ACTION: NormKey = ("mask", "action")
 MASK_OBSERVED: NormKey = ("mask", "observed")
-MASK_FRAME: NormKey = ("mask", "frame")
 MASK_VALID_ACTION: NormKey = ("mask", "valid_action")
 MASK_LOSS: NormKey = ("mask", "loss")  # one leaf per restricting step: mask/loss/<step>
 

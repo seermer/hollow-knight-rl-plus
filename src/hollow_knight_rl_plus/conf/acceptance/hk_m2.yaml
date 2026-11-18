@@ -1,0 +1,12 @@
+# @package acceptance
+# M2 acceptance (00 §6): thresholds on the run's final metrics. Add with +acceptance=hk_m2.
+checks:
+  reset_reliability: {metric: env/reset_success_rate, op: ">=", value: 0.99, why: "resets without intervention"}
+  game_restarts: {metric: env/relaunches, op: "<=", value: 2, why: "stuck states are rare"}
+  train_decisions_per_s: {metric: env/decisions_per_s/step_locked, op: ">=", value: 20, why: "usable step-locked rate"}
+  eval_decisions_per_s: {metric: env/decisions_per_s/realtime, op: ">=", value: 14.5, why: "realtime keeps 15 Hz"}
+  unattended_hours: {metric: run/wall_h, op: ">=", value: 2.0, why: "runs unattended this long (shown: 2.5 h, 2026-11-17)"}
+  focus_never_taken: {metric: env/focus_taken, op: "<=", value: 0, why: "no input reaches the user's apps"}
+  frame_identity: {metric: env/marker_misses, op: "<=", value: 0, why: "every observation matched to its frame"}
+  valid_episodes: {metric: train/valid_mean, op: ">=", value: 0.98, why: "faults are rare"}
+  eval_boss_damage: {metric: eval/boss_hp_frac_mean, op: "<=", value: 0.5, why: "evaluation removes half the boss bar"}

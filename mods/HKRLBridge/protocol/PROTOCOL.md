@@ -33,7 +33,14 @@ A failed request is answered with `{"type": "error", "reason": ...}`.
 | `bye` | none | Turns every role off (vanilla behaviour). |
 | `query` | `query {scene, focused, run_in_background, time_scale, capture_dt, target_fps, vsync, hero, game_state}` | Always available. |
 
-Options: `mute` (bool), `heartbeat_timeout_s` (5), `recovery_grace_s` (30), `max_block_s` (2), `realtime_fps` (60).
+Options: `mute` (bool), `heartbeat_timeout_s` (5), `recovery_grace_s` (30), `max_block_s` (2), `realtime_fps` (60),
+`frame_marker` (false; the hello reply then carries `frame_marker {cell, bits}`).
+
+**Frame marker.** With `frame_marker` on (and any role on), every rendered frame carries `Time.frameCount mod 2^bits`
+in its bottom-right corner, drawn over the game's GUI: on the bottom row, right-aligned, cells of `cell` x `cell`
+pixels, left to right a white guard cell, a black guard cell, then the bits, most significant first (white = 1).
+Defaults: `cell` 4, `bits` 16, so 72 x 4 pixels. A captured frame is matched to its exact game frame, and so to
+the signal snapshot and events of that frame; the client blanks the marker before using the image.
 
 Roles: `background`, `input`, `signals`, `time`, `reset`. With none enabled the mod is inert. Save isolation is
 not a role: it is on from launch (the game reads its save directory before any client connects).
@@ -69,8 +76,12 @@ the game. If no client says `hello` within `recovery_grace_s`, every role is tur
 vy, state, dead, accepting_input}`, `enemies [{id, name, hp, x, y}]`. A pushed snapshot with `frame = F` is the state
 that frame F renders.
 
-Events (pushed as `{"type": "event", "name": ...}`): `hero_damaged {amount, hp, hp_blue}`, `hero_died`,
+Events (pushed as `{"type": "event", "name": ...}`): `hero_damaged {amount, hp, hp_blue}`, `hero_died {cause}`,
 `enemy_hit {id, name, damage, hp}`, `enemy_died {id, name}`, `scene {scene}`, `soft_pause {reason}`, `soft_resume`.
+
+`hero_died` is sent once per life: when a hit leaves no health (`cause: damage`) or when the game calls
+`HeroController.Die` (`cause: die`). Godhome boss fights never call `Die`: the fatal hit leaves health at 0 and the
+game respawns the hero at the save's bench with full health.
 
 ## time
 

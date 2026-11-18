@@ -158,8 +158,29 @@ namespace HKRLBridge
             if (!Application.CanStreamedLevelBeLoaded(scene)) throw new ArgumentException($"scene '{scene}' does not exist");
 
             _phase = "waiting until a transition is possible";
-            // A dying or winning hero is already on its way back from the dream; let that finish first.
-            while (!HeroReady() || GameManager.instance.gameState != GameState.PLAYING) yield return null;
+            // A dying or winning hero is already on its way back from the dream; let that finish first. After a
+            // Godhome death the hero respawns at the save's bench and waits for a button press to get up (M2), so
+            // once the scene has settled and the hero still takes no input, press jump the way a player would.
+            double stuckSince = -1;
+            while (!HeroReady() || GameManager.instance.gameState != GameState.PLAYING)
+            {
+                if (SceneSettled() && !HeroReady())
+                {
+                    if (stuckSince < 0) stuckSince = Time.realtimeSinceStartupAsDouble;
+                    if (Time.realtimeSinceStartupAsDouble - stuckSince > 1.5)
+                    {
+                        _phase = "getting the hero up";
+                        InputRole.Forced["jump"] = 1f;
+                        yield return Wait(0.1);
+                        InputRole.Forced.Remove("jump");
+                        yield return Wait(1.0);
+                        continue;
+                    }
+                }
+                else stuckSince = -1;
+                yield return null;
+            }
+            _phase = "waiting until a transition is possible";
 
             _phase = "starting the transition";
             StaticVariableList.SetValue("bossSceneToLoad", scene);
