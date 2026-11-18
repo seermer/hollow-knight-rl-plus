@@ -1,0 +1,56 @@
+# @package _global_
+# Rainbow (Hessel et al. 2018): double, prioritized, dueling, multi-step, distributional, noisy.
+model:
+  acting: [encoder, q_head]
+  modules:
+    encoder: {_target_: ConvEncoder, in_keys: [obs/pixels], out_keys: [pred/latent]}
+    q_head:
+      _target_: CategoricalQHead
+      num_actions: ${env_info.num_actions}
+      atoms: 51
+      v_min: -10.0
+      v_max: 10.0
+      hidden: 512
+      in_keys: [pred/latent]
+      out_keys: [pred/q_logits, pred/q]
+
+buffer:
+  capacity: 1000000
+  storage: memory
+  sampler: {_target_: AnchorSampler, prioritized: true, alpha: 0.5, beta: 0.4}
+
+sinks:
+  replay: {_target_: BufferSink, commit: episode}
+
+actor:
+  selector: {_target_: Greedy}   # NoisyNet explores; the actor is in train mode while training
+  device: cpu
+  publish_every: 1               # updates between weight publishes (EveryKUpdates)
+
+algo:
+  algorithm: {_target_: PipelineAlgorithm}
+  programs:
+    main:
+      supports: [obs_augmentation]
+      source: {_target_: BufferSource}
+      loop: {_target_: Replay, batch_size: 32}
+      stages:
+        prepare:
+          frames: {_target_: StackFrames, k: 4, acting: true}
+          clip: {_target_: ClipReward, low: -1.0, high: 1.0}
+          nstep: {_target_: NStepReturn, n: 3, gamma: 0.99}
+        forward:
+          online: {_target_: Forward, modules: [encoder, q_head]}
+        targets:
+          q: {_target_: CategoricalTarget, modules: [encoder, q_head], double: true}
+        losses:
+          td: {_target_: CategoricalTDLoss, use_is_weights: true}
+        optimize:
+          _target_: SingleOptimizer
+          optimizer: {_target_: adam, lr: 6.25e-5, eps: 1.5e-4}
+          grad_transforms:
+            clip: {_target_: ClipNorm, max_norm: 10.0}
+        after:
+          priority: {_target_: UpdatePriorities}
+          target: {_target_: TargetUpdate, every: 8000}
+          noise: {_target_: ResetNoise}

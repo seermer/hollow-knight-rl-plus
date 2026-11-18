@@ -1,0 +1,10 @@
+#!/bin/sh
+# Merge gate: every commit that lands on main (the squash-merge of a dev branch)
+# must pass the linter and the formatter check. Dev branches are not gated.
+branch=$(git symbolic-ref --short HEAD 2>/dev/null)
+[ "$branch" = "main" ] || exit 0
+
+echo "pre-commit (main): ruff check + ruff format --check + lint-imports"
+uv run ruff check . || { echo "Lint failed: fix on the dev branch, then re-merge."; exit 1; }
+uv run ruff format --check . || { echo "Formatting differs: run 'uv run ruff format .' on the dev branch."; exit 1; }
+uv run lint-imports || { echo "Import rules (spec 09 §1.1) broken: fix on the dev branch."; exit 1; }

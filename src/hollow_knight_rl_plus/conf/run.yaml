@@ -1,0 +1,17 @@
+# Top-level run config (07 §1.1). Choose presets per group; tricks with +trick=[a,b].
+defaults:
+  - env: mock
+  - algo: rainbow
+  - schedule: smoke
+  - _self_
+
+run:
+  seed: 0
+  device: auto                # learner device: auto | cuda | cpu
+  allow_privileged_acting: false
+  tags: []
+  log_every_s: 30
+  plugins: []                 # output only: filled by the CLI (09 §3.1)
+
+env_info: {}                  # output only: derived from the env's specs during the build (07 §2)
+trick: {}

@@ -1,0 +1,12 @@
+# Seconds-scale schedule for wiring tests (preset × trick matrix): a few updates and one eval episode.
+phases:
+  - name: warmup
+    until: {env_steps: 64}
+    collect: {selector: {_target_: Uniform}, target: {steps: 32}}
+  - name: train
+    until: {env_steps: 100}
+    collect: {mode: train, target: {episodes: 1}}
+    learn: {trigger: episode_end, per_trigger: 2}
+  - name: eval
+    until: {phase.episodes: 1}
+    collect: {mode: eval, sinks: [], tags: [eval], target: {episodes: 1}}

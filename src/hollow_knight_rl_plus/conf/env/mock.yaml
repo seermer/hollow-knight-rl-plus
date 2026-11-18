@@ -1,0 +1,5 @@
+_target_: mock
+num_actions: 3
+size: 84
+episode_length: 12
+seed: ${run.seed}

@@ -1,0 +1,12 @@
+# A minute-scale run: random warm-up, learning at episode ends, a short greedy evaluation.
+phases:
+  - name: warmup
+    until: {env_steps: 500}
+    collect: {selector: {_target_: Uniform}, target: {steps: 100}}
+  - name: train
+    until: {env_steps: 2500}
+    collect: {mode: train, target: {episodes: 1}}
+    learn: {trigger: episode_end, ratio: 0.25}
+  - name: eval
+    until: {phase.episodes: 20}
+    collect: {mode: eval, sinks: [], tags: [eval], target: {episodes: 1}}

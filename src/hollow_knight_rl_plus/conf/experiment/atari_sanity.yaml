@@ -1,0 +1,28 @@
+# @package _global_
+# M1 sanity check (00 §6): data-efficient Rainbow (van Hasselt et al. 2019) on Atari 100k.
+# hkrl train +experiment=atari_sanity env.game=Freeway
+defaults:
+  - override /env: atari
+  - override /schedule: atari100k
+
+model:
+  modules:
+    q_head: {hidden: 256}
+buffer:
+  capacity: 100000
+  sampler:
+    beta: 0.4   # constant: annealing to 1 over only 100k steps learned worse (docs/results, M1 ablation)
+sinks:
+  replay: {commit: step}
+actor:
+  publish_every: 1
+algo:
+  programs:
+    main:
+      stages:
+        prepare:
+          nstep: {n: 20}
+        optimize:
+          optimizer: {lr: 1.0e-4}
+        after:
+          target: {every: 2000}

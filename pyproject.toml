@@ -1,14 +1,109 @@
 [project]
-name = "hollowknightrlplus"
+name = "hollow-knight-rl-plus"
 version = "0.1.0"
-description = "Add your description here"
+description = "Plug-and-play reinforcement learning framework for Hollow Knight boss fights from pixels"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "torch==2.15.*",
+    "tensordict==0.15.*",
+    "torchrl==0.15.*",
+    "gymnasium",
+    "hydra-core",
+    "hydra-zen",
+    "numpy",
+]
+
+[project.optional-dependencies]
+atari = ["gymnasium[atari]", "opencv-python-headless"]
+tb = ["tensorboard"]
+
+[dependency-groups]
+dev = ["pytest", "ruff", "pyright", "import-linter", "gymnasium[atari]", "opencv-python-headless"]  # atari: tests and the M1 sanity check
 
 [project.scripts]
-hollowknightrlplus = "hollowknightrlplus:main"
+hkrl = "hollow_knight_rl_plus.cli:main"
+
+[project.entry-points."hollow_knight_rl_plus.plugins"]
+builtin = "hollow_knight_rl_plus.plugins:register"
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.format]
+exclude = ["docs/**"]   # spec docs hold hand-aligned interface sketches, not code
+
+# Import rules of spec 09 §1.1, checked by `uv run lint-imports`.
+[tool.importlinter]
+root_package = "hollow_knight_rl_plus"
+
+[[tool.importlinter.contracts]]
+name = "core depends on no other framework package"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.core"]
+forbidden_modules = ["hollow_knight_rl_plus.ops", "hollow_knight_rl_plus.nn", "hollow_knight_rl_plus.agent", "hollow_knight_rl_plus.components", "hollow_knight_rl_plus.data", "hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.runtime", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "ops and nn are plain tensor code"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.ops", "hollow_knight_rl_plus.nn"]
+forbidden_modules = ["hollow_knight_rl_plus.core", "hollow_knight_rl_plus.agent", "hollow_knight_rl_plus.components", "hollow_knight_rl_plus.data", "hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.runtime", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "agent uses core, ops, nn only"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.agent"]
+forbidden_modules = ["hollow_knight_rl_plus.components", "hollow_knight_rl_plus.data", "hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.runtime", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "components use core, ops, agent only"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.components"]
+forbidden_modules = ["hollow_knight_rl_plus.nn", "hollow_knight_rl_plus.data", "hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.runtime", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "data uses core and ops only"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.data"]
+forbidden_modules = ["hollow_knight_rl_plus.nn", "hollow_knight_rl_plus.agent", "hollow_knight_rl_plus.components", "hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.runtime", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "envs use core (and envs.base) only"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.envs"]
+forbidden_modules = ["hollow_knight_rl_plus.ops", "hollow_knight_rl_plus.nn", "hollow_knight_rl_plus.agent", "hollow_knight_rl_plus.components", "hollow_knight_rl_plus.data", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.runtime", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "runners never import envs or components (injected as core protocols)"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.runners"]
+forbidden_modules = ["hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.components", "hollow_knight_rl_plus.nn", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]
+
+[[tool.importlinter.contracts]]
+name = "runtime uses core only"
+type = "forbidden"
+allow_indirect_imports = true  # the 09 §1.1 table governs direct imports
+source_modules = ["hollow_knight_rl_plus.runtime"]
+forbidden_modules = ["hollow_knight_rl_plus.ops", "hollow_knight_rl_plus.nn", "hollow_knight_rl_plus.agent", "hollow_knight_rl_plus.components", "hollow_knight_rl_plus.data", "hollow_knight_rl_plus.envs", "hollow_knight_rl_plus.runners", "hollow_knight_rl_plus.cli", "hollow_knight_rl_plus.plugins"]

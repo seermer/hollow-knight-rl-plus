@@ -1,0 +1,2 @@
+# Git hooks run under sh; CRLF would break the shebang line on checkout
+.githooks/* text eol=lf

@@ -1,0 +1,153 @@
+"""Drivers realise schedules (spec 06 §5). v1: ``SyncDriver``, same process and thread."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+from ..core.conditions import condition
+from ..core.counters import Counters
+from ..core.env import EpisodeSummary
+from ..core.events import EventBus
+from ..core.learning import UpdateBudget
+from .collector import Collector
+from .learner import Learner
+from .schedule import Phase, Schedule
+
+
+class ScheduleError(ValueError):
+    """A schedule the driver cannot realise (checked before anything runs)."""
+
+
+@dataclass
+class RunReport:
+    metrics: dict[str, float] = field(default_factory=dict)  # latest value of every metric
+    history: list[dict[str, float]] = field(default_factory=list)  # metrics after each trigger, with counters
+    wall_s: float = 0.0
+
+
+def episode_metrics(prefix: str, episodes: list[EpisodeSummary]) -> dict[str, float]:
+    if not episodes:
+        return {}
+    n = len(episodes)
+    return {
+        f"{prefix}/return": sum(e.return_ for e in episodes) / n,
+        f"{prefix}/length": sum(e.length for e in episodes) / n,
+        f"{prefix}/episodes": float(n),
+    }
+
+
+class SyncDriver:
+    """Collect and learn alternately in one thread.
+
+    ``episode_end``: collect full episodes, park the env, run ``ratio × steps`` (or ``per_trigger``)
+    updates, publish weights. ``every_k_steps``: collect ``target.steps`` steps, then the same.
+    ``now``: learn only. ``continuous`` needs an async driver and is rejected.
+    """
+
+    def __init__(self, counters: Counters, events: EventBus | None = None) -> None:
+        self.counters = counters
+        self.events = events or EventBus()
+
+    def validate(self, schedule: Schedule, can_park: bool) -> None:
+        for phase in schedule:
+            if phase.collect is None and phase.learn is None:
+                raise ScheduleError(f"phase {phase.name!r} neither collects nor learns")
+            learn = phase.learn
+            if learn is None:
+                continue
+            if learn.trigger == "continuous":
+                raise ScheduleError(f"phase {phase.name!r}: trigger 'continuous' needs an async driver")
+            if learn.trigger == "now" and (phase.collect is not None or learn.per_trigger is None):
+                raise ScheduleError(
+                    f"phase {phase.name!r}: trigger 'now' learns without collecting, per_trigger at a time"
+                )
+            if learn.trigger in ("episode_end", "every_k_steps") and phase.collect is None:
+                raise ScheduleError(f"phase {phase.name!r}: trigger {learn.trigger!r} needs a collect spec")
+            if learn.trigger == "episode_end" and not can_park:
+                raise ScheduleError(f"phase {phase.name!r} learns between episodes, but the env cannot park (02 §2.2)")
+            if learn.trigger == "episode_end" and phase.collect is not None:
+                t = phase.collect.target
+                if t.episodes is None and not t.finish_episode:
+                    raise ScheduleError(
+                        f"phase {phase.name!r}: episode_end learning needs a collect target that ends at an episode "
+                        "end (episodes, or finish_episode); otherwise the env would be parked mid-episode"
+                    )
+            if learn.trigger == "every_k_steps" and (phase.collect is None or phase.collect.target.steps is None):
+                raise ScheduleError(f"phase {phase.name!r}: every_k_steps needs collect.target.steps")
+            if learn.ratio is None and learn.per_trigger is None:
+                raise ScheduleError(f"phase {phase.name!r}: learn needs ratio or per_trigger")
+
+    def run(self, schedule: Schedule, collector: Collector, learner: Learner) -> RunReport:
+        self.validate(schedule, collector.env.can_park)
+        report = RunReport()
+        start = time.monotonic()
+        self.events.emit("run_start", self.counters.snapshot())
+        for index, phase in enumerate(schedule):
+            self.counters.start_phase(phase.name, index)
+            self.events.emit("phase_start", self.counters.snapshot(), phase=phase.name)
+            self._run_phase(phase, collector, learner, report)
+            self.events.emit("phase_end", self.counters.snapshot(), phase=phase.name)
+        report.wall_s = time.monotonic() - start
+        self.events.emit("run_end", self.counters.snapshot(), metrics=dict(report.metrics))
+        return report
+
+    def _run_phase(self, phase: Phase, collector: Collector, learner: Learner, report: RunReport) -> None:
+        until = condition(phase.until)
+        gate = condition(phase.learn.when) if phase.learn is not None and phase.learn.when is not None else None
+        default_selector = collector.actor.selector
+        if phase.collect is not None:
+            collector.set_actor_mode(phase.collect.mode)
+            collector.actor.set_selector(phase.collect.selector or default_selector)
+            collector.tags = phase.collect.tags
+        carry = 0.0
+        phase_episodes: list[EpisodeSummary] = []
+        try:
+            while not until(self.counters.snapshot(), report.metrics):
+                metrics: dict[str, float] = {}
+                steps = 0
+                if phase.collect is not None:
+                    got = collector.collect(phase.collect.target, phase.collect.sinks)
+                    steps = got.steps
+                    metrics.update(episode_metrics(phase.collect.mode, got.episodes))
+                    phase_episodes += got.episodes
+                    for ep in got.episodes:
+                        self.events.emit("episode_end", self.counters.snapshot(), summary=ep)
+                learn = phase.learn
+                if learn is not None and (gate is None or gate(self.counters.snapshot(), report.metrics)):
+                    if learn.per_trigger is not None:
+                        n = learn.per_trigger
+                    else:  # replay ratio; fractional updates carry over to the next trigger
+                        carry += (learn.ratio or 0.0) * steps
+                        n, carry = int(carry), carry - int(carry)
+                    if n > 0:
+                        if learn.trigger == "episode_end":
+                            collector.park()
+                        self.events.emit("update_start", self.counters.snapshot(), updates=n)
+                        up = learner.update(UpdateBudget(updates=n, wall_s=learn.max_wall_s, programs=learn.programs))
+                        learner.maybe_publish()
+                        metrics.update(up.metrics)
+                        self.events.emit("update_end", self.counters.snapshot(), report=up)
+                if metrics:
+                    report.metrics.update(metrics)
+                    snap = self.counters.snapshot()
+                    row = {
+                        **metrics,
+                        "env_steps": float(snap.env_steps),
+                        "episodes": float(snap.episodes),
+                        "updates": float(sum(snap.updates.values())),
+                    }
+                    report.history.append(row)
+                    self.events.emit("metrics", snap, metrics=row, phase=phase.name)
+            if phase_episodes:  # phase-level summary, e.g. eval/return_mean over every eval episode
+                summary = {
+                    f"{phase.name}/return_mean": sum(e.return_ for e in phase_episodes) / len(phase_episodes),
+                    f"{phase.name}/episodes": float(len(phase_episodes)),
+                }
+                report.metrics.update(summary)
+                self.events.emit("metrics", self.counters.snapshot(), metrics=summary, phase=phase.name)
+        finally:
+            # episodes never span phases: the next phase may use another mode, selector or sinks
+            collector.abandon_episode()
+            collector.actor.set_selector(default_selector)
+            collector.tags = ()
