@@ -26,6 +26,7 @@ from typing import Any
 
 from tensordict import TensorDict
 
+from ..core import keys as K
 from ..core.env import EpisodeSummary
 from ..core.keys import Key, as_key, key_str
 from . import video
@@ -149,6 +150,7 @@ class EpisodeFileSink:
                 video.encode(x, d / name)
                 videos[key_str(k)] = {"file": name, "shape": list(x.shape)}
                 td = td.exclude(k)
+        version = td.get(K.BEHAVIOR_POLICY_VERSION, None)
         td.memmap_(str(d / "records"))
         meta = {
             "schema_version": SCHEMA_VERSION,
@@ -165,6 +167,7 @@ class EpisodeFileSink:
             "extra": {k: v for k, v in asdict(summary)["extra"].items() if isinstance(v, (int, float, str, bool))},
             "keys": sorted(key_str(k) for k in records[0].keys(include_nested=True, leaves_only=True)),
             "videos": videos,
+            "policy_versions": None if version is None else [int(version.min()), int(version.max())],
             "run": self.run_meta,
         }
         (d / "meta.json").write_text(json.dumps(meta, indent=1))

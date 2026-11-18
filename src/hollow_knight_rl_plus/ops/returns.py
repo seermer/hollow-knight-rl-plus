@@ -100,3 +100,58 @@ def gather_time(x: Tensor, offset: Tensor) -> Tensor:
     feat = x.shape[offset.ndim :]
     idx = idx.reshape(*idx.shape, *([1] * len(feat))).expand(*idx.shape, *feat)
     return x.gather(offset.ndim - 1, idx)
+
+
+@dataclass
+class Advantages:
+    advantage: Tensor  # float [..., T]; 0 where not ``mask``
+    ret: Tensor  # float [..., T]: advantage + value, the value target
+    mask: Tensor  # bool [..., T]: the position has an advantage
+
+
+def gae(
+    value: Tensor,
+    reward: Tensor,
+    terminated: Tensor,
+    truncated: Tensor,
+    gamma: float,
+    lam: float,
+    *,
+    valid: Tensor | None = None,
+    valid_action: Tensor | None = None,
+    observed: Tensor | None = None,
+    is_init: Tensor | None = None,
+    stale: Tensor | None = None,
+) -> Advantages:
+    """Generalised advantage estimation (Schulman et al. 2016) over windows, with the record alignment above.
+
+    Position ``t`` has an advantage when a transition starts there (valid, observed record with a real action)
+    and its next record is in the window, of the same episode and valid. ``δ_t = r[t+1] + γ V(t+1) - V(t)``, with
+    no bootstrap if ``terminated[t+1]``; a truncated episode bootstraps from its final record's value. The λ-sum
+    continues into ``t + 1`` only while ``t + 1`` has an advantage itself, so a cut (window end, invalid or stale
+    record, episode end) truncates it there, bootstrapping from ``V`` as at a rollout end.
+    """
+    shape, device = value.shape, value.device
+
+    def flag(x: Tensor | None, default: bool) -> Tensor:
+        return torch.full(shape, default, dtype=torch.bool, device=device) if x is None else x.bool()
+
+    def nxt(x: Tensor, fill: float | bool) -> Tensor:
+        pad = torch.full((*x.shape[:-1], 1), fill, dtype=x.dtype, device=x.device)
+        return torch.cat([x[..., 1:], pad], dim=-1)
+
+    valid, valid_action = flag(valid, True), flag(valid_action, True)
+    observed, is_init, stale = flag(observed, True), flag(is_init, False), flag(stale, False)
+    usable = valid & ~stale & observed
+    mask = usable & valid_action & nxt(usable, False) & ~nxt(is_init, True)
+    term1 = nxt(terminated.bool(), False)
+    ends = term1 | nxt(truncated.bool(), False)
+    delta = nxt(reward.float(), 0.0) + gamma * nxt(value, 0.0) * (~term1) - value
+    cont = mask & ~ends & nxt(mask, False)
+    adv = torch.zeros_like(value)
+    running = torch.zeros_like(value[..., 0])
+    for t in range(shape[-1] - 1, -1, -1):
+        running = delta[..., t] + gamma * lam * cont[..., t] * running
+        adv[..., t] = running
+    adv = torch.where(mask, adv, torch.zeros_like(adv))
+    return Advantages(advantage=adv, ret=torch.where(mask, adv + value, torch.zeros_like(adv)), mask=mask)

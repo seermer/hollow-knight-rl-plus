@@ -36,6 +36,10 @@ class Phase:
     until: Mapping[str, Any] | Condition
     collect: CollectSpec | None = None
     learn: LearnSpec | None = None
+    on_enter: Sequence[str] = ()  # actions when the phase starts (06 §4): clear_buffer
 
 
 Schedule = Sequence[Phase]
+
+#: Phase entry actions the sync driver knows.
+ON_ENTER = frozenset({"clear_buffer"})

@@ -12,6 +12,7 @@ from ..core import keys as K
 from ..core.counters import CounterSnapshot
 from ..core.keys import Key, NormKey, as_key
 from ..core.specs import Categorical, Composite, Unbounded
+from .distributions import CategoricalDist
 from .schedules import ScalarSchedule, as_schedule
 
 
@@ -107,3 +108,25 @@ class Uniform(ActionSelector):
             mask = _legal(td, spec.n) if isinstance(spec, Categorical) else None
             out.set((*K.ACTION, *k), spec.rand(td.batch_size, generator=ctx.rng, mask=mask))
         return out
+
+
+class Sample(ActionSelector):
+    """Samples the categorical policy in ``logits_key`` over legal actions; writes ``behavior/log_prob``, which
+    on-policy losses compare against (05 §4.1). With ``mode=True`` takes the most likely action instead (the log
+    probability is still that action's)."""
+
+    def __init__(self, logits_key: Key = "pred/logits", action_key: Key = "action/index", mode: bool = False) -> None:
+        self.logits_key, self.action_key, self.mode = as_key(logits_key), as_key(action_key), mode
+        self.requires = (self.logits_key,)
+        self.behavior_spec = Composite().set(K.BEHAVIOR_LOG_PROB, Unbounded())
+
+    def compatible(self, action_spec: Composite) -> bool:
+        return _single_categorical(action_spec, self.action_key) is not None
+
+    def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
+        logits = td.get(self.logits_key)
+        dist = CategoricalDist(logits, _legal(td, logits.shape[-1]))
+        action = dist.mode() if self.mode else dist.sample(ctx.rng)
+        return TensorDict(
+            {self.action_key: action, K.BEHAVIOR_LOG_PROB: dist.log_prob(action)}, batch_size=td.batch_size
+        )

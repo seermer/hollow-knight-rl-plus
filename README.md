@@ -24,6 +24,11 @@ uv run hkrl train                                  # Rainbow on the mock env (mi
 uv run hkrl train +trick=[drq]                     # with a trick
 uv run hkrl train +experiment=atari_sanity env.game=Freeway   # data-efficient Rainbow, Atari 100k
 uv run hkrl train +experiment=hk_hornet +acceptance=hk_m2       # Hollow Knight: Hornet, with M2 acceptance checks
+uv run hkrl train algo=ppo schedule=tiny_onpolicy  # PPO on the mock env
+uv run hkrl train +experiment=atari_ppo env.game=Pong            # PPO, CleanRL reference setting
+uv run hkrl train +experiment=atari_der env.game=KungFuMaster    # data-efficient Rainbow, published DER setting
+uv run hkrl train algo=bc schedule=offline dataset.roots=[outputs/<run>]   # behaviour cloning from episode files
+uv run hkrl record +experiment=hk_hornet           # record your own play as demonstrations (game window comes to front)
 ```
 
 Any config value can be overridden on the command line (Hydra syntax). Runs write `metrics.csv`,

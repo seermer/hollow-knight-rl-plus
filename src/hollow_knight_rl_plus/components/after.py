@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import torch
 from tensordict import TensorDict
 
+from ..agent.distributions import CategoricalDist
 from ..core import keys as K
 from ..core.keys import Key, as_key
 from ..core.learning import LearnerContext, ModelInfo, Step, loss_mask, requirements
@@ -79,4 +80,30 @@ class ResetNoise(Step):
     def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
         ctx.model.reset_noise(self.which)
         ctx.targets.reset_noise(self.which)
+        return batch
+
+
+class KLEarlyStop(Step):
+    """Stops the epochs of an on-policy update (05 §4.1 step 5) once the policy moved too far from the one that
+    collected the rollout: when the minibatch's approximate KL ((r - 1) - log r) exceeds ``target_kl`` it sets
+    ``ctx.scratch["stop"]``. Computed from the logits of this update's forward pass."""
+
+    def __init__(
+        self, target_kl: float = 0.015, logits_key: Key = "pred/logits", action_key: Key = "action/index"
+    ) -> None:
+        self.target_kl = target_kl
+        self.logits_key, self.action_key = as_key(logits_key), as_key(action_key)
+        self.requires = requirements(self.logits_key, self.action_key, K.BEHAVIOR_LOG_PROB)
+        self.optional = requirements(K.MASK_ACTION)
+
+    def describe(self, available: Composite, model: ModelInfo) -> Composite:
+        return Composite()
+
+    def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
+        dist = CategoricalDist(batch.get(self.logits_key), batch.get(K.MASK_ACTION, None))
+        log_ratio = dist.log_prob(batch.get(self.action_key)) - batch.get(K.BEHAVIOR_LOG_PROB)
+        mask = loss_mask(batch, ctx.layout)
+        kl = float((((log_ratio.exp() - 1) - log_ratio) * mask).sum() / mask.sum().clamp(min=1))
+        if kl > self.target_kl:
+            ctx.scratch["stop"] = True
         return batch

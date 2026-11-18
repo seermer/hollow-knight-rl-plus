@@ -175,6 +175,26 @@ def restore_in_background(hwnd: int) -> None:
     _user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 
+def bring_to_front(hwnd: int) -> None:
+    """Restores and activates the window, for a person who is about to play (demonstrations only: training never
+    takes focus). Windows lets only the foreground thread hand focus over, so this joins its input queue briefly."""
+    if _user32.IsIconic(hwnd):
+        _user32.ShowWindow(hwnd, SW_RESTORE)
+    fg = _user32.GetForegroundWindow()
+    fg_thread = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    me = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = bool(fg_thread and fg_thread != me and _user32.AttachThreadInput(me, fg_thread, True))
+    try:
+        _user32.BringWindowToTop(hwnd)
+        _user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            _user32.AttachThreadInput(me, fg_thread, False)
+
+
+SW_RESTORE = 9
+
+
 def log_tail(layout: Layout, n: int = 40) -> str:
     p: Path = layout.log
     return "\n".join(p.read_text("utf-8", errors="replace").splitlines()[-n:]) if p.exists() else "(no log)"

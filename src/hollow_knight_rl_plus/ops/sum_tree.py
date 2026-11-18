@@ -32,6 +32,9 @@ class SumTree:
         weight = torch.as_tensor(weight, dtype=torch.float64).expand(index.shape).reshape(-1)
         if index.numel() == 0:
             return
+        if index.numel() == 1:  # one record per step (step commits): plain floats, no tensor ops per level
+            self._set_one(int(index[0]), float(weight[0]))
+            return
         if (index < 0).any() or (index >= self.capacity).any():
             raise IndexError("sum tree index out of range")
         if (weight < 0).any() or not torch.isfinite(weight).all():
@@ -46,6 +49,18 @@ class SumTree:
         for _ in range(self._depth):
             node = node // 2
             self.tree[node] = self.tree[2 * node] + self.tree[2 * node + 1]
+
+    def _set_one(self, slot: int, w: float) -> None:
+        if not 0 <= slot < self.capacity:
+            raise IndexError("sum tree index out of range")
+        if not (w >= 0 and w != float("inf")):
+            raise ValueError("weights must be finite and non-negative")
+        t = self.tree.numpy()  # shares memory with the tensor
+        node = slot + self._size
+        t[node] = w
+        while node > 1:
+            node //= 2
+            t[node] = t[2 * node] + t[2 * node + 1]
 
     def find(self, mass: Tensor) -> Tensor:
         """Slots whose cumulative-weight interval contains each ``mass`` in ``[0, total)``."""

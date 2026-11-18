@@ -117,6 +117,16 @@ class ModFeed:
                 raise ModError(f"no signal snapshot before t={t:.4f} within {timeout}s")
             time.sleep(0.002)
 
+    def pressed_between(self, after_frame: int, upto_frame: int) -> set[str]:
+        """Logical inputs the game read as pressed in any frame in ``(after_frame, upto_frame]`` (protocol 0.2.0
+        ``input``): what was pressed during one tick, by the player or by the mod."""
+        self._pull()
+        out: set[str] = set()
+        for s in self.snaps:
+            if after_frame < s["frame"] <= upto_frame:
+                out.update(s.get("input") or ())
+        return out
+
     def take_events(self, upto_frame: int | None = None, upto_t: float | None = None) -> list[Message]:
         self._pull()
         keep, out = [], []

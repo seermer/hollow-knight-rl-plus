@@ -33,6 +33,7 @@ USAGE = """usage: hkrl [--plugins a,b] <command> [overrides...]
 commands:
   train   build and run a schedule
   check   compose, patch and validate a config without running it
+  record  record demonstrations: you play, episodes go to <run dir>/episodes (03 §6)
   list    list registered components by group
 """
 
@@ -155,6 +156,40 @@ def _check_app(cfg: DictConfig) -> None:
     check(cfg)
 
 
+def record(cfg: DictConfig, output_dir: str | Path) -> dict:
+    """Record ``record.episodes`` demonstrations with the env in human input mode (03 §6)."""
+    from ..data.episodes import EpisodeFileSink
+    from ..runners.build import build_env, run_meta
+    from ..runners.recorder import DemoRecorder
+
+    cfg = _prepare(cfg)
+    opts = OmegaConf.to_container(cfg.get("record") or {}, resolve=True)
+    assert isinstance(opts, dict)
+    env = build_env(cfg, plugins.registry(), input_mode="human")
+    # only what episode metadata reads: the model is never built here, so its env-derived fields stay unresolved
+    resolved = {k: OmegaConf.to_container(cfg[k], resolve=True) for k in ("env", "run") if k in cfg}
+    sink = EpisodeFileSink(
+        output_dir=str(output_dir),
+        keep_tags=("demo", "eval"),
+        max_disk_gb=float(opts.get("max_disk_gb", 50.0)),
+        keep_last=10_000,
+        run_meta={**run_meta(resolved, str(output_dir)), "recorded_by": "human"},
+    )
+    tags = tuple(opts.get("tags") or ("demo",))
+    log.info("recording %s demonstrations: play the fight in the game window", opts.get("episodes", 5))
+    report = DemoRecorder(env, [sink], episodes=int(opts.get("episodes", 5)), tags=tags).run()
+    log.info("%s; episode files in %s", report.summary(), Path(output_dir) / "episodes")
+    return {"episodes": len(report.episodes), "steps": report.steps, "unrepresentable": report.unrepresentable}
+
+
+@hydra.main(config_path=f"pkg://{CONFIG_MODULE}", config_name=CONFIG_NAME, version_base="1.3")
+@_guarded
+def _record_app(cfg: DictConfig) -> None:
+    from hydra.core.hydra_config import HydraConfig
+
+    print(json.dumps(record(cfg, HydraConfig.get().runtime.output_dir), indent=2))
+
+
 def _list() -> None:
     reg = plugins.registry()
     for group in reg.groups():
@@ -178,7 +213,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if command == "list":
         _list()
         return
-    apps = {"train": _train_app, "check": _check_app}
+    apps = {"train": _train_app, "check": _check_app, "record": _record_app}
     if command not in apps:
         sys.exit(f"unknown command {command!r}\n\n{USAGE}")
     extra = [d for d in plugins.registry().config_dirs if d != f"pkg://{CONFIG_MODULE}"]

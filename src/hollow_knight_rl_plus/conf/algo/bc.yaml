@@ -1,0 +1,53 @@
+# @package _global_
+# Behaviour cloning: a policy trained to predict the recorded action from what the agent saw. Offline: the data
+# comes from episode files (demonstrations or any run), set with dataset.roots and its filters.
+# hkrl train algo=bc schedule=offline dataset.roots=[outputs/<run>] dataset.tags=[demo]
+dataset:
+  roots: ???
+  tags: null
+  exclude_tags: [eval]
+  outcome: any
+
+model:
+  acting: [encoder, policy_head]
+  modules:
+    encoder: {_target_: ConvEncoder, hidden: 512, in_keys: [obs/pixels], out_keys: [pred/latent]}
+    policy_head:
+      _target_: PolicyHead
+      num_actions: ${env_info.num_actions}
+      in_keys: [pred/latent]
+      out_keys: [pred/logits]
+
+buffer:
+  capacity: 1000                 # the run's own replay is unused offline
+  storage: memory
+
+sinks: {}
+
+actor:
+  selector: {_target_: Sample, mode: true}
+  device: cpu
+  publish_every: 1
+
+algo:
+  algorithm: {_target_: PipelineAlgorithm}
+  programs:
+    main:
+      source:
+        _target_: DatasetSource
+        roots: ${dataset.roots}
+        tags: ${dataset.tags}
+        exclude_tags: ${dataset.exclude_tags}
+        outcome: ${dataset.outcome}
+        fill_missing: [behavior]   # how the recording run chose actions; BC reads only the actions themselves
+      loop: {_target_: Replay, batch_size: 64}
+      stages:
+        prepare:
+          frames: {_target_: StackFrames, k: 4, acting: true}
+        forward:
+          online: {_target_: Forward, modules: [encoder, policy_head]}
+        losses:
+          bc: {_target_: BehaviorCloning}
+        optimize:
+          _target_: SingleOptimizer
+          optimizer: {_target_: adam, lr: 2.5e-4, eps: 1.0e-5}

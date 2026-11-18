@@ -12,7 +12,7 @@ from ..core.events import EventBus
 from ..core.learning import UpdateBudget
 from .collector import Collector
 from .learner import Learner
-from .schedule import Phase, Schedule
+from .schedule import ON_ENTER, Phase, Schedule
 
 
 class ScheduleError(ValueError):
@@ -58,6 +58,11 @@ class SyncDriver:
 
     def validate(self, schedule: Schedule, can_park: bool) -> None:
         for phase in schedule:
+            unknown = sorted(set(phase.on_enter) - ON_ENTER)
+            if unknown:
+                raise ScheduleError(
+                    f"phase {phase.name!r}: unknown on_enter actions {unknown}; known: {sorted(ON_ENTER)}"
+                )
             if phase.collect is None and phase.learn is None:
                 raise ScheduleError(f"phase {phase.name!r} neither collects nor learns")
             learn = phase.learn
@@ -112,7 +117,17 @@ class SyncDriver:
         self._last_health = now
         return {f"env/{k}": float(v) for k, v in info().items()}
 
+    def _enter(self, phase: Phase, collector: Collector) -> None:
+        """``clear_buffer``: forget what the run's replay holds (every sink's buffer), e.g. random warm-up data
+        before an on-policy phase, whose rollouts must come from the policy alone."""
+        if "clear_buffer" in phase.on_enter:
+            for sink in collector.sinks.values():
+                buffer = getattr(sink, "buffer", None)
+                if buffer is not None:
+                    buffer.clear()
+
     def _run_phase(self, phase: Phase, collector: Collector, learner: Learner, report: RunReport) -> None:
+        self._enter(phase, collector)
         until = condition(phase.until)
         gate = condition(phase.learn.when) if phase.learn is not None and phase.learn.when is not None else None
         default_selector = collector.actor.selector
@@ -145,7 +160,14 @@ class SyncDriver:
                         if learn.trigger == "episode_end":
                             collector.park()
                         self.events.emit("update_start", self.counters.snapshot(), updates=n)
-                        up = learner.update(UpdateBudget(updates=n, wall_s=learn.max_wall_s, programs=learn.programs))
+                        up = learner.update(
+                            UpdateBudget(
+                                updates=n,
+                                wall_s=learn.max_wall_s,
+                                programs=learn.programs,
+                                rollout_tail=collector.rollout_tail() if learn.trigger == "every_k_steps" else None,
+                            )
+                        )
                         learner.maybe_publish()
                         metrics.update(up.metrics)
                         self.events.emit("update_end", self.counters.snapshot(), report=up)

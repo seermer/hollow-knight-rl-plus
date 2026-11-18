@@ -1,0 +1,7 @@
+# @package trick.cql
+# Conservative Q-learning (Kumar et al. 2020) for offline value learning: adds the CQL penalty to value-based
+# programs' losses. Use with an offline source, e.g. algo=rainbow with a DatasetSource and schedule=offline.
+patches:
+  - at: "algo.programs.*.stages.losses"
+    merge: {cql: {_target_: CQLPenalty, alpha: 1.0}}
+    when: {slot_present: algo.programs.main.stages.targets.q}

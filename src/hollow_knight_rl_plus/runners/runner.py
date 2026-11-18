@@ -41,11 +41,12 @@ class Runner:
         seed: int | None = None,
         publish_every: int = 1,
         phase_selectors: Sequence[ActionSelector] = (),
+        recurrent_on_sync: str = "defer",
     ) -> None:
         model = algorithm.model
         everyone = [selector, *phase_selectors]  # the actor's history must serve every selector of the run
         plan = plan_acting(
-            env.record_spec,
+            env.record_spec.merge(model.state_spec(algorithm.acting_modules())),
             algorithm.acting_steps(),
             model,
             algorithm.acting_modules(),
@@ -53,7 +54,9 @@ class Runner:
             tuple(dict.fromkeys(k for s in everyone for k in s.optional)),
             allow_privileged=allow_privileged_acting,
         )
-        actor = Actor(model, plan, selector, env.action_spec, device=actor_device, seed=seed)
+        actor = Actor(
+            model, plan, selector, env.action_spec, device=actor_device, seed=seed, recurrent_on_sync=recurrent_on_sync
+        )
         if not selector.compatible(env.action_spec):
             raise ValueError(f"{type(selector).__name__} is not compatible with the env's action spec")
         self.sync = LocalWeightSync(algorithm.acting_modules())

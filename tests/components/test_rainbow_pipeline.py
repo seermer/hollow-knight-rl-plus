@@ -6,10 +6,11 @@ from tensordict import TensorDict
 
 from hollow_knight_rl_plus.components.after import ResetNoise, TargetUpdate
 from hollow_knight_rl_plus.components.algorithm import PipelineAlgorithm, Program, Replay
+from hollow_knight_rl_plus.components.losses import CategoricalTDLoss
 from hollow_knight_rl_plus.components.optimize import ClipNorm, SingleOptimizer, adam
 from hollow_knight_rl_plus.components.prepare import StackFrames
 from hollow_knight_rl_plus.core.counters import Counters
-from hollow_knight_rl_plus.core.learning import UpdateBudget
+from hollow_knight_rl_plus.core.learning import UpdateBudget, WindowLayout
 from hollow_knight_rl_plus.core.pipeline import PipelineError, StepEntry, plan_program
 from hollow_knight_rl_plus.data.replay import AnchorSampler, ReplayBuffer
 from hollow_knight_rl_plus.data.sources import BufferSource
@@ -128,6 +129,31 @@ def test_rainbow_learns_the_paying_action():
     assert not torch.equal(priorities_before, buf.sampler.priority)  # PER feedback reached the buffer
     after = greedy_accuracy(algo, gen)
     assert after > 0.95, (before, after)
+
+
+def test_kl_priority_excludes_target_entropy_but_keeps_training_loss():
+    algo, _, _ = build()
+    runner = algo.runners["main"]
+    # The first target matches the prediction, the second is a terminal point mass, and the third is masked.
+    batch = TensorDict(
+        {
+            ("pred", "q_logits"): torch.zeros(3, 1, 1, 2),
+            ("target", "probs"): torch.tensor([[[0.5, 0.5]], [[1.0, 0.0]], [[0.0, 1.0]]]),
+            ("action", "index"): torch.zeros(3, 1, dtype=torch.long),
+            ("mask", "observed"): torch.tensor([[True], [True], [False]]),
+        },
+        batch_size=[3, 1],
+    )
+    ce = CategoricalTDLoss(use_is_weights=False)
+    kl = CategoricalTDLoss(use_is_weights=False, priority="kl")
+    ce_ctx = runner.context(WindowLayout(past=0, trained=1, future=0))
+    kl_ctx = runner.context(ce_ctx.layout)
+    ce_priority = ce(batch, ce_ctx)["aux", "td_error"].flatten()
+    kl_priority = kl(batch, kl_ctx)["aux", "td_error"].flatten()
+    log_two = torch.tensor(2.0).log().item()
+    torch.testing.assert_close(ce_priority, torch.tensor([log_two, log_two, 0.0]))
+    torch.testing.assert_close(kl_priority, torch.tensor([0.0, log_two, 0.0]))
+    torch.testing.assert_close(ce_ctx.scalars, kl_ctx.scalars)
 
 
 def test_state_dict_round_trip():

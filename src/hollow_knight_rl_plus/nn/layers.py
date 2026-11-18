@@ -127,3 +127,55 @@ def set_exploration(module: nn.Module, on: bool) -> None:
 def linear(out_features: int, noisy: bool, sigma0: float = 0.5) -> nn.Module:
     """A lazy linear layer, noisy or plain."""
     return LazyNoisyLinear(out_features, sigma0) if noisy else nn.LazyLinear(out_features)
+
+
+class _Orthogonal:
+    """Mixin for lazy layers: orthogonal weights with ``gain`` and zero bias once materialised (the init PPO
+    implementations use; Engstrom et al. 2020 found it matters)."""
+
+    gain: float = 1.0
+
+    def reset_parameters(self) -> None:
+        if self.has_uninitialized_params() or self.in_features == 0:  # pyright: ignore[reportAttributeAccessIssue]
+            return
+        nn.init.orthogonal_(self.weight, self.gain)  # pyright: ignore[reportAttributeAccessIssue]
+        if self.bias is not None:  # pyright: ignore[reportAttributeAccessIssue]
+            nn.init.zeros_(self.bias)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class OrthogonalLazyLinear(_Orthogonal, nn.LazyLinear):
+    def __init__(self, out_features: int, gain: float = math.sqrt(2)) -> None:
+        super().__init__(out_features)
+        self.gain = gain
+
+
+class _OrthogonalConvInit(_Orthogonal):
+    def reset_parameters(self) -> None:
+        if self.has_uninitialized_params() or self.in_channels == 0:  # pyright: ignore[reportAttributeAccessIssue]
+            return
+        nn.init.orthogonal_(self.weight, self.gain)  # pyright: ignore[reportAttributeAccessIssue]
+        if self.bias is not None:  # pyright: ignore[reportAttributeAccessIssue]
+            nn.init.zeros_(self.bias)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class OrthogonalLazyConv2d(_OrthogonalConvInit, nn.LazyConv2d):
+    def __init__(self, out_channels: int, kernel_size: int, stride: int = 1, gain: float = math.sqrt(2)) -> None:
+        super().__init__(out_channels, kernel_size, stride)
+        self.gain = gain
+
+
+def lazy_linear(out_features: int, init: str = "default", gain: float = math.sqrt(2)) -> nn.Module:
+    """A lazy linear layer with PyTorch's default init or orthogonal init (``init="orthogonal"``)."""
+    if init == "default":
+        return nn.LazyLinear(out_features)
+    if init == "orthogonal":
+        return OrthogonalLazyLinear(out_features, gain)
+    raise ValueError(f"unknown init {init!r}; use 'default' or 'orthogonal'")
+
+
+def lazy_conv(out_channels: int, kernel: int, stride: int, init: str = "default") -> nn.Module:
+    if init == "default":
+        return nn.LazyConv2d(out_channels, kernel, stride)
+    if init == "orthogonal":
+        return OrthogonalLazyConv2d(out_channels, kernel, stride)
+    raise ValueError(f"unknown init {init!r}; use 'default' or 'orthogonal'")

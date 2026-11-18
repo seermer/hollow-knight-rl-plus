@@ -31,6 +31,33 @@ class Model(nn.Module):
         if unknown:
             raise ValueError(f"acting names unknown modules {unknown}")
         self.acting = tuple(acting)
+        for name, block in self.blocks.items():
+            shapes = getattr(block.module, "state_shapes", None)
+            if shapes is None:
+                continue
+            ins, outs = set(map(as_key, block.in_keys)), set(map(as_key, block.out_keys))
+            for s in shapes:
+                if ("state", name, s) not in ins or ("next_state", name, s) not in outs:
+                    raise ValueError(
+                        f"recurrent module {name!r} must read state/{name}/{s} and write next_state/{name}/{s} "
+                        f"(04 §1.1); its keys are in={sorted(ins)} out={sorted(outs)}"
+                    )
+
+    def recurrent(self, names: Sequence[str] | None = None) -> list[str]:
+        """Modules (of ``names``, default all) that carry state between steps."""
+        return [n for n in (names or list(self.blocks)) if hasattr(self._block(n).module, "state_shapes")]
+
+    def state_spec(self, names: Sequence[str] | None = None) -> Composite:
+        """``state/<module>/<name>`` specs of the recurrent modules (04 §1.1); empty for stateless models."""
+        out = Composite()
+        for n in self.recurrent(names):
+            for s, shape in self._block(n).module.state_shapes.items():
+                out = out.set(("state", n, s), Unbounded(tuple(shape), meta=Meta(provenance="agent")))
+        return out
+
+    def initial_state(self, batch_size: Sequence[int], names: Sequence[str] | None = None) -> TensorDict:
+        """Zeros for every ``state/*`` key: the state at an episode start."""
+        return self.state_spec(names).zero(tuple(batch_size))
 
     def _block(self, name: str) -> TensorDictModule:
         try:

@@ -17,4 +17,5 @@ run:
 
 env_info: {}                  # output only: derived from the env's specs during the build (07 §2)
 acceptance: {checks: {}}      # thresholds on final metrics, e.g. +acceptance=hk_m2
+record: {episodes: 5, tags: [demo], max_disk_gb: 50}   # hkrl record: demonstrations (03 §6)
 trick: {}

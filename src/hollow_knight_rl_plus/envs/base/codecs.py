@@ -36,13 +36,33 @@ class MacroDiscrete:
     attacks and dashes on the press, not while held. Index 0 must be ``noop``; it is the placeholder action.
 
         macros: [noop, left, right, jump, left+jump, right+jump, attack!, up+attack!, down+attack!, dash!]
+
+    ``encode`` maps observed inputs (a person's, 03 §6) back to a macro. ``clean`` names rules applied first, to
+    inputs whose extra keys change nothing the macros can express:
+
+    - ``opposite_directions``: left and right both pressed in one tick (turning around within it) keep the one not
+      held in the previous tick, i.e. the one just pressed; if that is unclear, both are dropped.
+    - ``aim_without_use``: up or down with nothing that uses a direction (attack, cast, quick cast) is looking or
+      aiming, so it is dropped (``down+left`` -> ``left``, ``down`` -> ``noop``).
     """
 
     requires_signals: tuple = ()
     state_spec = Composite()
     required_capabilities = InputCapabilities(background_safe=True, axes=False, min_event_spacing_s=0.0, ack="dispatch")
 
-    def __init__(self, macros: Sequence[str], tap_s: float | None = None) -> None:
+    CLEAN_RULES = ("opposite_directions", "aim_without_use")
+    DIRECTION_USERS = frozenset({"attack", "cast", "quick_cast"})
+
+    def __init__(
+        self,
+        macros: Sequence[str],
+        tap_s: float | None = None,
+        clean: Sequence[str] = ("opposite_directions", "aim_without_use"),
+    ) -> None:
+        unknown = [r for r in clean if r not in self.CLEAN_RULES]
+        if unknown:
+            raise ValueError(f"MacroDiscrete: unknown clean rules {unknown}; known: {list(self.CLEAN_RULES)}")
+        self.clean_rules = tuple(clean)
         if not macros or _parse(macros[0]) != ((), ()):
             raise ValueError("MacroDiscrete: the first macro must be 'noop'")
         self.macros = list(macros)
@@ -70,8 +90,30 @@ class MacroDiscrete:
         return None
 
     def encode(self, observed: InputTimeline, state: TensorDict, tick_s: float) -> tuple[TensorDict | None, TensorDict]:
-        pressed = {e.input for e in observed.events if e.at == 0.0 and e.value > 0}
+        """The macro whose inputs are exactly those pressed at some point of the observed tick (held or tapped
+        alike: at decision rate the difference is not visible), after ``clean``; None if no macro has that set
+        (03 §6: such rows are flagged, not guessed). ``state`` may hold ``previous``, the last tick's inputs."""
+        pressed = {e.input for e in observed.events if e.value > 0}
+        return self.encode_pressed(pressed), state
+
+    def clean(self, pressed: set[str] | frozenset[str], previous: set[str] | frozenset[str] = frozenset()) -> set[str]:
+        """Apply the ``clean`` rules to one tick's pressed inputs (``previous``: the tick before's)."""
+        out = set(pressed)
+        if "opposite_directions" in self.clean_rules and {"left", "right"} <= out:
+            new = {"left", "right"} - set(previous)
+            out -= {"left", "right"}
+            if len(new) == 1:
+                out |= new
+        if "aim_without_use" in self.clean_rules and not out & self.DIRECTION_USERS:
+            out -= {"up", "down"}
+        return out
+
+    def encode_pressed(
+        self, pressed: set[str] | frozenset[str], previous: set[str] | frozenset[str] = frozenset()
+    ) -> TensorDict | None:
+        """The macro for one tick's pressed inputs after cleaning, or None if no macro has that set."""
+        cleaned = self.clean(pressed, previous)
         for i, (hold, tap) in enumerate(self.table):
-            if set(hold) | set(tap) == pressed:
-                return TensorDict({"index": torch.tensor(i)}, batch_size=[]), state
-        return None, state
+            if set(hold) | set(tap) == cleaned:
+                return TensorDict({"index": torch.tensor(i)}, batch_size=[])
+        return None

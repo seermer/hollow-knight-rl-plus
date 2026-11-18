@@ -217,6 +217,8 @@ def plan_program(
     spec_at: dict[str, Composite] = {}
     program_margin: Margins = (0, 0)
     privileged_reads: dict[str, list[NormKey]] = {}
+    # behaviour consistency (05 §7.1): key -> the non-acting step that changed the observation it derives from
+    altered: dict[NormKey, str] = {}
 
     for st in order:
         spec_at[st] = available
@@ -269,6 +271,16 @@ def plan_program(
                         privileged_reads.setdefault(f"{st}.{step.name}", []).append(leaf)
             if kind.losses:
                 program_margin = _max(program_margin, in_margin)
+            read_leaves = [leaf for leaves in matched.values() for leaf in leaves]
+            tainted = {leaf: altered[leaf] for leaf in read_leaves if leaf in altered}
+            if tainted and any(is_under(k, K.BEHAVIOR) for k in read_leaves):
+                by = sorted(set(tainted.values()))
+                raise PipelineError(
+                    f"{where} compares against what the actor computed (behavior/*), but reads "
+                    f"{sorted(key_str(k) for k in tainted)}, which {by} changed after acting (05 §7.1): the actor "
+                    "never saw that representation. Apply the change at acting time too, or write it to a separate "
+                    "key that only other losses read"
+                )
             # outputs
             try:
                 out = step.describe(available, model)
@@ -285,6 +297,13 @@ def plan_program(
                 priv = False if boundary else (leaf.meta.privileged or privileged)
                 available = available.set(k, leaf.with_meta(privileged=priv))
                 margins[k] = in_margin
+                in_place = k in read_leaves
+                if in_place and is_under(k, K.OBS) and not step.acting:
+                    altered[k] = where
+                elif tainted:
+                    altered[k] = min(tainted.values())
+                else:
+                    altered.pop(k, None)
             for p in step.provides:
                 if not _matching_leaves(out, p):
                     raise PipelineError(f"{where}: provides {key_str(p)} but describe() returned no spec for it")

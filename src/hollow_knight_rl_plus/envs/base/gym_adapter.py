@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Literal
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 import gymnasium as gym
 import numpy as np
@@ -37,6 +37,8 @@ class GymAdapter:
     - The action spec has one field, ``index``, for ``Discrete`` spaces (``action/index``).
     - ``reward`` is declared privileged by default: it comes from the env's internals (01 §2).
     - ``valid`` is always true: a plain Gymnasium env has no watchdog.
+    - ``info_signals`` maps numeric ``info`` entries to ``signals/<name>`` (privileged: env internals), e.g. an
+      Atari game's ``lives`` for learning-time steps such as ``LifeLossTerminal``.
 
     The factory is called once at construction to read the spaces (the env is closed again, no
     handle is kept) and once in ``open()``.
@@ -50,8 +52,10 @@ class GymAdapter:
         reward_privileged: bool = True,
         seed: int | None = None,
         can_park: bool = True,
+        info_signals: Mapping[str, str] | None = None,
     ) -> None:
         self.make, self.obs_key, self.seed, self.can_park = make, as_key(obs_key), seed, can_park
+        self.info_signals = dict(info_signals or {})
         probe = make()
         try:
             obs_space, act_space = probe.observation_space, probe.action_space
@@ -83,6 +87,10 @@ class GymAdapter:
             .set(K.IS_INIT, Binary())
             .set(K.MASK_VALID_ACTION, Binary())
         )
+        for name in self.info_signals.values():
+            self.record_spec = self.record_spec.set(
+                (*K.SIGNALS, name), Unbounded(meta=Meta(provenance="framework", privileged=True))
+            )
         self.env: gym.Env | None = None
         self._first_reset = True
         self._opens = 0
@@ -101,7 +109,15 @@ class GymAdapter:
             x = x.permute(2, 0, 1)
         return x.contiguous()
 
-    def _record(self, obs: np.ndarray, reward: float, terminated: bool, truncated: bool, init: bool) -> TensorDict:
+    def _record(
+        self,
+        obs: np.ndarray,
+        reward: float,
+        terminated: bool,
+        truncated: bool,
+        init: bool,
+        info: Mapping[str, Any] | None = None,
+    ) -> TensorDict:
         done = terminated or truncated
         rec = TensorDict(
             {
@@ -115,6 +131,10 @@ class GymAdapter:
             },
             batch_size=[],
         )
+        for key, name in self.info_signals.items():
+            if info is None or key not in info:
+                raise KeyError(f"the env's info has no {key!r} (info_signals)")
+            rec.set((*K.SIGNALS, name), torch.tensor(float(info[key])))
         return rec.unsqueeze(0)
 
     def _env(self) -> gym.Env:
@@ -125,15 +145,15 @@ class GymAdapter:
     def reset(self) -> TensorDict:
         seed = None if self.seed is None or not self._first_reset else self.seed + 1_000_003 * (self._opens - 1)
         self._first_reset = False
-        obs, _ = self._env().reset(seed=seed)
-        return self._record(obs, 0.0, False, False, init=True)
+        obs, info = self._env().reset(seed=seed)
+        return self._record(obs, 0.0, False, False, init=True, info=info)
 
     def step(self, action: TensorDict) -> TensorDict:
         a = action.get((*K.ACTION, "index"), None)
         if a is None:
             raise KeyError(f"action is missing {key_str((*K.ACTION, 'index'))}")
-        obs, reward, terminated, truncated, _ = self._env().step(int(a.reshape(-1)[0]))
-        return self._record(obs, float(reward), bool(terminated), bool(truncated), init=False)
+        obs, reward, terminated, truncated, info = self._env().step(int(a.reshape(-1)[0]))
+        return self._record(obs, float(reward), bool(terminated), bool(truncated), init=False, info=info)
 
     def park(self) -> None:
         pass  # a simulator idles for free

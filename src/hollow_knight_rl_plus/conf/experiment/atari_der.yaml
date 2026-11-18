@@ -1,0 +1,37 @@
+# @package _global_
+# Data-efficient Rainbow as published (van Hasselt et al. 2019, appendix table), the source of the reference scores
+# used in later Atari 100k tables (e.g. SPR's): life loss ends an episode for learning, n = 20, a smaller torso
+# (32 and 64 channels, 5x5 filters, stride 5), 256 hidden units, NoisyNet parameter 0.1, priority exponent 0.5 with
+# correction 0.4 -> 1, target copy every 2,000 updates, Adam lr 1e-4 (eps 1.5e-4), gradient norm 10, sampling from
+# 1,600 steps, one update per step. Not stated there and kept as in canonical Rainbow: no sticky actions, noop starts.
+# Dopamine's later "DER" config (n = 10, Nature torso, 512 units, epsilon-greedy) is a different agent.
+# M1's atari_sanity was a looser sanity check (sticky actions, Nature torso, NoisyNet 0.5, no life loss).
+# hkrl train +experiment=atari_der env.game=KungFuMaster
+defaults:
+  - override /env: atari
+  - override /schedule: atari100k
+
+env:
+  sticky_actions: 0.0
+model:
+  modules:
+    encoder: {channels: [32, 64], kernels: [5, 5], strides: [5, 5]}
+    q_head: {hidden: 256, sigma0: 0.1}
+buffer:
+  capacity: 100000
+  sampler:
+    alpha: 0.5
+    beta: {_target_: Linear, start: 0.4, end: 1.0, steps: 100000}
+sinks:
+  replay: {commit: step}
+algo:
+  programs:
+    main:
+      stages:
+        prepare:
+          life: {_target_: LifeLossTerminal}
+          nstep: {n: 20}
+        optimize:
+          optimizer: {lr: 1.0e-4, eps: 1.5e-4}
+        after:
+          target: {every: 2000}

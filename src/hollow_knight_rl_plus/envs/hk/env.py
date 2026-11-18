@@ -13,6 +13,10 @@ Clock modes (08 §4.4):
   observation, then takes the first frame that arrives at or after the end of the tick and at least ``settle_s``
   after the game consumed the input (02 §2.1).
 
+``input_mode="human"`` is for demonstrations (03 §6): the mod injects nothing (its input role stays off), the player
+plays at the realtime clock, and ``step()`` ignores its action and only waits out the tick. Every record holds
+``input/<name>``: what the game read as pressed during the tick before it, whoever pressed it.
+
 Faults (lost connection, no frame, an input that was not consumed) end the episode as truncated with an
 invalid final record (01 §4.4) through ``health()``; the next ``reset()`` recovers, relaunching the game if needed.
 """
@@ -33,7 +37,7 @@ from ...core.env import EnvHealth
 from ...core.reward import RewardFn, RewardTerm, Termination, TerminationRule, first_termination
 from ...core.specs import Binary, Composite, Meta, Unbounded
 from ..base.codecs import MacroDiscrete
-from ..base.inputs import InputTimeline
+from ..base.inputs import LOGICAL_INPUTS, InputTimeline
 from ..base.obs import PixelObs
 from . import parts
 from .mod import ModConnection, ModError
@@ -75,7 +79,13 @@ class HKEnv:
         window: tuple[int, int] = (1280, 720),
         mod_options: Mapping[str, Any] | None = None,
         frame_marker: bool = True,
+        input_mode: Literal["agent", "human"] = "agent",
     ) -> None:
+        if input_mode not in ("agent", "human"):
+            raise ValueError(f"unknown input_mode {input_mode!r}")
+        self.input_mode = input_mode
+        if input_mode == "human":
+            clock = eval_clock = "realtime"  # a person plays in real time
         for c in (clock, eval_clock or clock):
             if c not in ("step_locked", "realtime"):
                 raise ValueError(f"unknown clock mode {c!r}")
@@ -169,6 +179,9 @@ class HKEnv:
             .set(("time", "input_frame"), Unbounded((), torch.int64, meta=TIME))
             .set(K.TIME_STALE, Binary(meta=TIME))
         )
+        pressed = Meta(provenance="mod", privileged=True)
+        for name in LOGICAL_INPUTS:  # what the game read as pressed during the tick before the record
+            spec = spec.set((*K.INPUT, name), Binary(meta=pressed))
         return spec
 
     # ---- lifecycle ------------------------------------------------------------------------------------
@@ -180,7 +193,8 @@ class HKEnv:
         self.mod = ModConnection(port=self.port)
         self.feed = parts.ModFeed(self.mod)
         self.sink = parts.ModSocketSink(self.mod)
-        hello = self.mod.open(ROLES, self.mod_options, timeout=120.0)
+        roles = ROLES if self.input_mode == "agent" else [r for r in ROLES if r != "input"]
+        hello = self.mod.open(roles, self.mod_options, timeout=120.0)
         log.info("helper mod %s, game %s", hello.get("mod_version"), hello.get("game_version"))
         if hello.get("frame_marker"):
             from .capture import FrameMarker
@@ -210,13 +224,27 @@ class HKEnv:
             self.launcher.start()
 
     def _find_window(self) -> int:
-        from .launcher import find_window, restore_in_background
+        from .launcher import find_window
 
-        hwnd = self.launcher.send_to_back(timeout=60.0) if self.launcher else find_window()
+        if self.launcher is None:
+            hwnd = find_window()
+        elif self.input_mode == "human":
+            hwnd = self.launcher.window(timeout=60.0)
+        else:
+            hwnd = self.launcher.send_to_back(timeout=60.0)
         if not hwnd:
             raise EnvFault("no Hollow Knight window found")
-        restore_in_background(hwnd)
+        self._place_window(hwnd)
         return hwnd
+
+    def _place_window(self, hwnd: int) -> None:
+        """Training keeps the game behind the user's windows; a person recording demonstrations gets it in front."""
+        from .launcher import bring_to_front, restore_in_background
+
+        if self.input_mode == "human":
+            bring_to_front(hwnd)
+        else:
+            restore_in_background(hwnd)
 
     def _open_capture(self, hwnd: int) -> Any:
         from .capture import WgcFrameSource
@@ -226,16 +254,13 @@ class HKEnv:
         return cap
 
     def _restore_window(self) -> None:
-        from .launcher import restore_in_background
-
-        assert self.hwnd
-        restore_in_background(self.hwnd)
+        assert self.hwnd is not None
+        self._place_window(self.hwnd)
 
     def close(self) -> None:
         if self.mod is not None:
             try:
-                if self.sink is not None:
-                    self.sink.release_all()
+                self._release_inputs()
                 self.mod.request({"type": "time.mode", "mode": "realtime"}, timeout=2.0)
             except (ModError, OSError):
                 pass
@@ -264,8 +289,7 @@ class HKEnv:
         if self.mod is None:
             return
         try:
-            assert self.sink is not None
-            self.sink.release_all()
+            self._release_inputs()
             self.mod.request({"type": "time.pause"})
         except ModError as e:
             log.warning("park failed: %s", e)
@@ -293,7 +317,9 @@ class HKEnv:
                 if attempt or self._fault is not None:
                     self._recover(restart=attempt >= 2 and self.launcher is not None)  # stuck game: restart it
                 rec = self._reset_once()
-                if self.stats["relaunches"] == launches:  # a (re)launched game opens in front, like at open()
+                if (
+                    self.stats["relaunches"] == launches and self.input_mode == "agent"
+                ):  # a (re)launched game opens in front, like at open()
                     self._check_focus(before)
                 return rec
             except (ModError, EnvFault, TimeoutError, OSError) as e:
@@ -307,7 +333,7 @@ class HKEnv:
         self._fault = self._fault_t = None
         if self._next_clock is not None:
             self.clock, self._next_clock = self._next_clock, None
-        self.sink.release_all()
+        self._release_inputs()
         self.mod.request({"type": "time.mode", "mode": "realtime"})  # resets need frames to run; leaves a pause
         if self.capture.minimised():
             self._restore_window()
@@ -332,7 +358,7 @@ class HKEnv:
         self._codec_state = self.codec.initial_state()
         self._episode = {"clock/realtime": float(self.clock == "realtime")}
         self.stats["resets"] += 1
-        rec = self._record(frame, snap, [], init=True, input_exec=(float("nan"), -1))
+        rec = self._record(frame, snap, [], init=True, input_exec=(float("nan"), -1), pressed=set())
         rec.set(K.REWARD, torch.zeros(()))
         self._prev = rec
         self._t_out = time.perf_counter()
@@ -347,10 +373,14 @@ class HKEnv:
         timeline, self._codec_state = self.codec.decode(act, TensorDict({}), self._codec_state, self.tick_s)
         self._t += 1
         t0 = time.perf_counter()
+        before = int(self._prev["time", "frame"])
         try:
-            frame, snap, events, exec_ = (
-                self._step_locked(timeline) if self.clock == "step_locked" else self._step_realtime(timeline)
-            )
+            if self.input_mode == "human":
+                frame, snap, events, exec_ = self._step_human()
+            elif self.clock == "step_locked":
+                frame, snap, events, exec_ = self._step_locked(timeline)
+            else:
+                frame, snap, events, exec_ = self._step_realtime(timeline)
         except (ModError, EnvFault, TimeoutError, OSError) as e:
             return self._faulted(str(e))
         if snap.get("scene") not in (None, self.scenario["scene"]):  # fights end by death or win, not by leaving
@@ -360,8 +390,28 @@ class HKEnv:
         acc[0] += 1
         acc[1] += now - (self._t_out if self.clock == "realtime" and self._t_out is not None else t0)
         self._t_out = now
-        rec = self._record(frame, snap, events, init=False, input_exec=exec_)
+        pressed = self.feed.pressed_between(before, int(snap["frame"]))
+        rec = self._record(frame, snap, events, init=False, input_exec=exec_, pressed=pressed)
         return self._finish(rec).unsqueeze(0).clone()
+
+    def _step_human(self):
+        """Demonstrations: nothing is sent; wait out the tick and take the first frame after it."""
+        assert self.feed is not None
+        self._tick_end += self.tick_s
+        now = time.perf_counter()
+        if now > self._tick_end + self.tick_s:
+            self._tick_end = now
+        elif now < self._tick_end:
+            time.sleep(self._tick_end - now)
+        frame = self._frame(lambda: self.capture.next_after(self._frame_index, self._tick_end, self.frame_timeout_s))
+        snap = self._snapshot_of(frame)
+        events = self.feed.take_events(upto_frame=int(snap["frame"]))
+        return frame, snap, events, (None, None)
+
+    def _release_inputs(self) -> None:
+        """Release what the mod holds; in human mode the mod injects nothing (its input role is off)."""
+        if self.input_mode == "agent" and self.sink is not None:
+            self.sink.release_all()
 
     def _step_locked(self, timeline: InputTimeline):
         assert self.mod is not None and self.sink is not None and self.feed is not None
@@ -480,7 +530,15 @@ class HKEnv:
             self.stats["stale"] += 1
             return _Stale(self._last_frame)
 
-    def _record(self, frame, snap, events, init: bool, input_exec: tuple[float | None, int | None]) -> TensorDict:
+    def _record(
+        self,
+        frame,
+        snap,
+        events,
+        init: bool,
+        input_exec: tuple[float | None, int | None],
+        pressed: set[str] | frozenset[str] = frozenset(),
+    ) -> TensorDict:
         self._last_frame = frame
         stale = isinstance(frame, _Stale)
         if not stale:
@@ -515,6 +573,8 @@ class HKEnv:
         rec.set(K.VALID, torch.tensor(True))
         rec.set(K.IS_INIT, torch.tensor(init))
         rec.set(K.MASK_VALID_ACTION, torch.tensor(True))
+        for name in LOGICAL_INPUTS:
+            rec.set((*K.INPUT, name), torch.tensor(name in pressed))
         return rec
 
     def _finish(self, rec: TensorDict) -> TensorDict:
@@ -529,8 +589,7 @@ class HKEnv:
             rec.set(K.TERMINATED if end.kind == "terminated" else K.TRUNCATED, torch.tensor(True))
             rec.set(K.MASK_VALID_ACTION, torch.tensor(False))
             self._episode[f"end/{end.reason}"] = 1.0
-            assert self.sink is not None
-            self.sink.release_all()
+            self._release_inputs()
         self._prev = rec
         return rec
 
@@ -540,8 +599,7 @@ class HKEnv:
         self.stats["faults"] += 1
         self._fault, self._fault_t = reason, self._t
         self._episode["end/fault"] = 1.0
-        if self.sink is not None:
-            self.sink.release_all()
+        self._release_inputs()
         assert self._prev is not None
         rec = self._prev.clone()
         rec.set(K.IS_INIT, torch.tensor(False))

@@ -135,9 +135,21 @@ class Collector:
         self._episode = {"id": self.counters.new_episode_id(), "t": 0, "return": 0.0, "sinks": []}
         self._record = rec
 
-    def _write(self, rec: TensorDict, sinks: Sequence[StepSink]) -> None:
+    def _stamp(self, rec: TensorDict) -> None:
         rec.set(K.EPISODE_ID, torch.full(rec.batch_size, self._episode["id"], dtype=torch.int64))
         rec.set(K.T, torch.full(rec.batch_size, self._episode["t"], dtype=torch.int64))
+
+    def rollout_tail(self) -> TensorDict | None:
+        """Read the next observation for bootstrapping before the actor decides on it."""
+        if self._record is None:
+            return None
+        tail = self._record.clone()
+        self._stamp(tail)
+        tail.set(K.MASK_VALID_ACTION, torch.zeros_like(tail.get(K.VALID)))
+        return self._conform(tail)
+
+    def _write(self, rec: TensorDict, sinks: Sequence[StepSink]) -> None:
+        self._stamp(rec)
         full = self._conform(rec)
         for sink in sinks:
             sink.write(full)
@@ -228,6 +240,7 @@ class Collector:
         for k, v in noop.items(include_nested=True, leaves_only=True):
             final.set((*K.ACTION, *K.as_key(k)), v)
         final.set(K.BEHAVIOR_POLICY_VERSION, torch.full(final.batch_size, self.actor.policy_version))
+        final.update(self.actor.state())  # recurrent state before the final record (04 §1.1); empty if stateless
         self._write(final, sinks)
         info = getattr(self.env, "episode_info", None)  # optional env extras (wins, reward per term, ...)
         summary = self._summary(

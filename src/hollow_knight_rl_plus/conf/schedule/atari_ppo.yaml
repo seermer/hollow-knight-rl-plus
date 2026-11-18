@@ -1,0 +1,11 @@
+# PPO on Atari: rollouts of 1024 steps (the reference's 8 envs x 128 steps, collected from one env), learned from
+# once each (4 epochs of 4 minibatches). 10M agent steps (40M frames, the reference budget), then 10 evaluation
+# episodes. Shorter runs: override until.env_steps and the experiment's lr_scale.steps together.
+phases:
+  - name: train
+    until: {env_steps: 10000000}
+    collect: {mode: train, target: {steps: 1024}}
+    learn: {trigger: every_k_steps, per_trigger: 1}
+  - name: eval
+    until: {phase.episodes: 10}
+    collect: {mode: eval, sinks: [], tags: [eval], target: {episodes: 1}}

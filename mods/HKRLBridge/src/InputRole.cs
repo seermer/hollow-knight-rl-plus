@@ -46,6 +46,21 @@ namespace HKRLBridge
 
         internal static IEnumerable<string> KnownInputs() => Map.Keys.Concat(new[] { "move_x", "move_y" });
 
+        private static readonly Dictionary<string, string> LogicalOf = Map.ToDictionary(kv => kv.Value, kv => kv.Key);
+
+        /// <summary>The logical inputs the hero's action set reads as pressed this frame, whoever presses them: the
+        /// player's keyboard or pad when the input role is off (demonstrations, 03 §6), the mod when it is on.</summary>
+        internal static JArray Pressed()
+        {
+            var set = Actions;
+            var pressed = new JArray();
+            if (set == null) return pressed;
+            IndexActions(set);
+            foreach (var kv in FieldOf)
+                if (kv.Key.IsPressed && LogicalOf.TryGetValue(kv.Value, out string name)) pressed.Add(name);
+            return pressed;
+        }
+
         internal static HeroActions Actions => InputHandler.Instance == null ? null : InputHandler.Instance.inputActions;
 
         internal static void Set(bool on)

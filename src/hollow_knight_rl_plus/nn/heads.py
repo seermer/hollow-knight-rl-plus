@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
-from .layers import linear
+from .layers import lazy_linear, linear
 
 
 class CategoricalQHead(nn.Module):
@@ -49,3 +49,26 @@ class CategoricalQHead(nn.Module):
             logits = adv
         q = (logits.softmax(-1) * self.support).sum(-1)  # pyright: ignore[reportOperatorIssue]
         return logits, q
+
+
+class PolicyHead(nn.Module):
+    """Logits over ``num_actions`` (a categorical policy). ``init_gain`` 0.01 with orthogonal init starts the
+    policy near uniform, as PPO implementations do."""
+
+    def __init__(self, num_actions: int, init: str = "orthogonal", init_gain: float = 0.01) -> None:
+        super().__init__()
+        self.net = lazy_linear(num_actions, init, init_gain)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.net(x)
+
+
+class ValueHead(nn.Module):
+    """A scalar state value, shape ``[N]``."""
+
+    def __init__(self, init: str = "orthogonal", init_gain: float = 1.0) -> None:
+        super().__init__()
+        self.net = lazy_linear(1, init, init_gain)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.net(x).squeeze(-1)

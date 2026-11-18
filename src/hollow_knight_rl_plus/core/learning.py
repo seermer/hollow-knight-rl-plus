@@ -209,6 +209,8 @@ class UpdateBudget:
     updates: int | None = None
     wall_s: float | None = None
     programs: list[str] | Literal["all"] = "all"
+    policy_version: int | None = None  # the version the learner is at (None: it updated since publishing, 04 §4.2)
+    rollout_tail: TensorDict | None = None  # pending observation after step-based collection
 
 
 @dataclass

@@ -1,0 +1,28 @@
+# @package _global_
+# Recurrent Rainbow: the Rainbow preset with a GRU core between encoder and head, learned on sequences with
+# stored state and burn-in (R2D2, Kapturowski et al. 2019). Exercises the recurrent path (04 §1.1, 04 §4.3).
+defaults:
+  - rainbow
+
+model:
+  acting: [encoder, core, q_head]
+  modules:
+    core:
+      _target_: GRUCore
+      hidden: 256
+      in_keys: [pred/latent, state/core/h]
+      out_keys: [pred/core, next_state/core/h]
+    q_head: {in_keys: [pred/core]}
+
+actor:
+  recurrent_on_sync: defer      # weights that arrive mid-episode are applied at the next episode start
+
+algo:
+  programs:
+    main:
+      trained: 8                 # positions trained per sampled sequence
+      stages:
+        forward:
+          online: {_target_: SequenceForward, modules: [encoder, core, q_head], burn_in: 4}
+        targets:
+          q: {_target_: CategoricalTarget, modules: [encoder, core, q_head], double: true, sequence: true}

@@ -20,7 +20,7 @@ namespace HKRLBridge
     /// </summary>
     internal static class Bridge
     {
-        internal const string ProtocolVersion = "0.1.0";
+        internal const string ProtocolVersion = "0.2.0";
         internal static readonly string[] AvailableRoles = { "background", "input", "signals", "time", "reset" };
 
         internal static readonly Server Server = new Server();

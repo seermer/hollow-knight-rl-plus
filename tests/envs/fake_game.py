@@ -94,6 +94,9 @@ class FakeGame:
         self.late_last_frame_s = 0.0  # present a step's last frame this long after the step's reply
         self.die_event = False  # Godhome sends no hero_died (the fatal hit only); True: also send one
         self.scene = "GG_Hornet_1"
+        self.roles: list[str] = []
+        self.player = None  # frame -> set of inputs a person presses (used while the input role is off)
+        self._player_prev: set[str] = set()
         self.conn: socket.socket | None = None
         self.lock = threading.RLock()
         self._closed = False
@@ -151,6 +154,7 @@ class FakeGame:
             on = bool((m.get("options") or {}).get("frame_marker"))
             self.capture.marker = on
             marker = {"cell": MARKER.cell, "bits": MARKER.bits} if on else None
+            self.roles = list(m["roles"])
             self._reply(m, {"type": "hello", "roles": m["roles"], "game_version": "fake", "frame_marker": marker})
         elif t == "query":
             self._reply(m, {"type": "query", "scene": "GG_Workshop"})
@@ -171,6 +175,8 @@ class FakeGame:
             else:
                 self._frame()
                 self._reply(m, {"type": "time.mode"})
+        elif t.startswith("input.") and "input" not in self.roles:
+            self._reply(m, {"type": "error", "reason": "role 'input' is not enabled"})
         elif t == "input.timeline":
             self.pending = m
         elif t == "input.release_all":
@@ -213,6 +219,16 @@ class FakeGame:
                 self._send({"type": "event", "name": "enemy_hit", "id": 7, "damage": 100, "hp": self.boss_hp})
                 if self.boss_hp == 0:
                     self._send({"type": "event", "name": "enemy_died", "id": 7})
+        if "input" in self.roles:
+            pressed = {k for k, v in self.held.items() if v > 0}
+        else:  # a person plays: their presses reach the game directly
+            pressed = set(self.player(self.frame)) if self.player is not None else set()
+            if "attack" in pressed and "attack" not in self._player_prev and self.boss_hp > 0:
+                self.boss_hp = max(0, self.boss_hp - 100)
+                self._send({"type": "event", "name": "enemy_hit", "id": 7, "damage": 100, "hp": self.boss_hp})
+                if self.boss_hp == 0:
+                    self._send({"type": "event", "name": "enemy_died", "id": 7})
+            self._player_prev = pressed
         if self.frame % self.hurt_every == 0 and self.hero_hp > 0:
             self.hero_hp -= 1
             self._send({"type": "event", "name": "hero_damaged", "amount": 1, "hp": self.hero_hp, "hp_blue": 0})
@@ -220,7 +236,16 @@ class FakeGame:
                 self._send({"type": "event", "name": "hero_died"})
         hero = {"hp": self.hero_hp, "hp_max": 9, "hp_blue": 0, "mp": 0, "mp_reserve": 0, "x": 1.0, "y": 2.0}
         enemies = [{"id": 7, "name": "Hornet Boss 1", "hp": self.boss_hp, "x": 0, "y": 0}] if self.boss_hp > 0 else []
-        self._send({"type": "signals", "time": self.frame / 60, "scene": self.scene, "hero": hero, "enemies": enemies})
+        self._send(
+            {
+                "type": "signals",
+                "time": self.frame / 60,
+                "scene": self.scene,
+                "hero": hero,
+                "enemies": enemies,
+                "input": sorted(pressed),
+            }
+        )
         if present:
             self.capture.present(self.frame)
 

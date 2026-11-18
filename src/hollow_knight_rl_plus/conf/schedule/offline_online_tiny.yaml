@@ -1,0 +1,13 @@
+# Seconds-scale offline -> online schedule for wiring tests (+experiment=offline_to_online): 20 offline updates of
+# `pretrain`, then online learning of `main` from fresh replay, then one evaluation episode.
+phases:
+  - name: offline
+    until: {updates.pretrain: 20}
+    learn: {trigger: now, per_trigger: 10, programs: [pretrain]}
+  - name: train
+    until: {env_steps: 64}
+    collect: {mode: train, target: {episodes: 1}}
+    learn: {trigger: episode_end, per_trigger: 2, programs: [main]}
+  - name: eval
+    until: {phase.episodes: 1}
+    collect: {mode: eval, sinks: [], tags: [eval], target: {episodes: 1}}

@@ -9,7 +9,7 @@ from tensordict import TensorDict
 
 from ..core import keys as K
 from ..core.keys import Key, NormKey, as_key, key_str, loss_mask_key
-from ..core.learning import ModelInfo, Step, StepContext, requirements
+from ..core.learning import LearnerContext, ModelInfo, Step, StepContext, loss_mask, requirements
 from ..core.specs import Binary, Bounded, Composite, Leaf, Unbounded
 from ..ops.frames import stack_frames
 from ..ops.returns import nstep_bootstrap
@@ -171,3 +171,51 @@ def random_shift(x: torch.Tensor, pad: int) -> torch.Tensor:
     cols = (sx[:, None] + torch.arange(w, device=x.device))[:, None, :]  # [n, 1, w]
     out = padded[torch.arange(n, device=x.device)[:, None, None], :, rows, cols]  # [n, h, w, c]
     return out.permute(0, 3, 1, 2).to(x.dtype).reshape(*lead, c, h, w)
+
+
+class NormalizeAdvantage(Step):
+    """Normalises ``key`` in place to zero mean and unit standard deviation over the positions that may contribute
+    to losses. PPO runs it per minibatch (a stage after the rollout stages, 05 §4.1)."""
+
+    def __init__(self, key: Key = "target/advantage", eps: float = 1e-8) -> None:
+        self.key, self.eps = as_key(key), eps
+        self.requires = requirements(self.key)
+        self.provides = (self.key,)
+
+    def describe(self, available: Composite, model: ModelInfo) -> Composite:
+        return Composite().set(self.key, available[self.key])
+
+    def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
+        x = batch.get(self.key)
+        mask = loss_mask(batch, ctx.layout)
+        n = mask.sum().clamp(min=1)
+        mean = (x * mask).sum() / n
+        var = ((x - mean) ** 2 * mask).sum() / (n - 1).clamp(min=1)
+        batch.set(self.key, torch.where(mask, (x - mean) / (var.sqrt() + self.eps), x))
+        return batch
+
+
+class LifeLossTerminal(Step):
+    """Marks records where ``lives`` dropped (against the previous record of the same episode) as ``terminated``,
+    in place, so returns and advantages stop at a life loss while the env plays whole games. This is the learning
+    side of the reference Atari setups (``EpisodicLifeEnv`` in baselines/CleanRL, ``terminal_on_life_loss`` in
+    Dopamine); episode returns stay full-game scores. The record keeps its action: the next life starts there."""
+
+    def __init__(self, lives_key: Key = "signals/lives") -> None:
+        self.lives_key = as_key(lives_key)
+        self.requires = requirements(self.lives_key, K.TERMINATED, K.IS_INIT, K.MASK_OBSERVED)
+        self.provides = (K.TERMINATED,)
+        self.context = 1
+
+    def describe(self, available: Composite, model: ModelInfo) -> Composite:
+        return Composite().set(K.TERMINATED, available[K.TERMINATED])
+
+    def __call__(self, batch: TensorDict, ctx: StepContext) -> TensorDict:
+        lives = batch.get(self.lives_key).float()
+        prev = torch.cat([lives[..., :1], lives[..., :-1]], dim=-1)
+        prev_ok = torch.cat(
+            [torch.zeros_like(lives[..., :1], dtype=torch.bool), batch.get(K.MASK_OBSERVED)[..., :-1].bool()], -1
+        )
+        lost = (lives < prev) & prev_ok & ~batch.get(K.IS_INIT).bool()
+        batch.set(K.TERMINATED, batch.get(K.TERMINATED).bool() | lost)
+        return batch

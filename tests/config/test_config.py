@@ -174,12 +174,19 @@ def test_trick_skipped_when_program_does_not_support_it():
     assert "augment" not in [s.name for s in b.algorithm.runners["main"].plan.stages["prepare"]]
 
 
+#: Each preset with a schedule it can run (on-policy presets have no random warm-up) and the tricks it supports.
+PRESETS = {"rainbow": ("tiny", set(TRICKS)), "ppo": ("tiny_onpolicy", set())}
+
+
+@pytest.mark.parametrize("algo", sorted(PRESETS))
 @pytest.mark.parametrize("tricks", [[], *[[t] for t in TRICKS], TRICKS], ids=lambda t: "+".join(t) or "base")
-def test_preset_trick_matrix_runs_on_mock(tricks):
-    """M1 exit criterion: the preset × trick matrix builds and runs a few updates on MockEnv."""
-    overrides = [f"+trick=[{','.join(tricks)}]"] if tricks else []
+def test_preset_trick_matrix_runs_on_mock(algo, tricks):
+    """M1 exit criterion: the preset × trick matrix builds and runs a few updates on MockEnv. A trick that does
+    not apply to a preset (e.g. augmentation on PPO, target updates without target networks) is skipped."""
+    schedule, supported = PRESETS[algo]
+    overrides = [f"algo={algo}", f"schedule={schedule}"] + ([f"+trick=[{','.join(tricks)}]"] if tricks else [])
     b = build(*overrides)
-    assert {p.trick for p in b.patches} == set(tricks)
+    assert {p.trick for p in b.patches} == set(tricks) & supported
     report = b.runner.run(b.schedule)
     assert b.runner.counters.updates["main"] >= 2
     assert "eval/return_mean" in report.metrics

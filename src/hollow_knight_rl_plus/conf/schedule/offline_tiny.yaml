@@ -1,0 +1,9 @@
+# Seconds-scale offline schedule for wiring tests: 20 updates from the program's data source, no collection,
+# then one evaluation episode.
+phases:
+  - name: offline
+    until: {updates.main: 20}
+    learn: {trigger: now, per_trigger: 10}
+  - name: eval
+    until: {phase.episodes: 1}
+    collect: {mode: eval, sinks: [], tags: [eval], target: {episodes: 1}}

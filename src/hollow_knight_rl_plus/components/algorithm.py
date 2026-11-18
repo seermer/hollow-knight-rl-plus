@@ -14,6 +14,7 @@ from tensordict import TensorDict
 from torch import Tensor
 
 from ..agent.model import Model, TargetNetworks
+from ..core import keys as K
 from ..core.counters import Counters
 from ..core.data import SampleRequest
 from ..core.keys import NormKey
@@ -25,6 +26,8 @@ from ..core.learning import (
     Step,
     UpdateBudget,
     UpdateReport,
+    WindowLayout,
+    loss_mask,
 )
 from ..core.pipeline import ProgramPlan, StepEntry, plan_program
 from ..core.specs import Composite
@@ -71,6 +74,110 @@ class Replay:
         return done, False
 
 
+class StalePolicyError(RuntimeError):
+    """An on-policy rollout was not collected by the learner's current weights (05 §4.1 step 1)."""
+
+
+class Epochs:
+    """The on-policy lifecycle of one update call (05 §4.1).
+
+    1. The rollout is every record the source committed since its last clear, with boundary context when provided.
+       Every committed record must carry the learner's current version, and the learner must be at it (no update since that
+       publish; the learner passes it as ``UpdateBudget.policy_version``). Otherwise the call fails, unless
+       ``allow_stale_policy``, in which case the mismatch is only counted (``metric/stale_records``).
+    2. ``rollout_stages`` run once over the whole rollout, without gradient, with every position trained.
+    3. ``epochs`` passes: the positions that may contribute to losses are shuffled and split into
+       ``minibatches``; the remaining stages run per minibatch (as ``[M, 1]`` windows) and each is one update.
+    4. A step may set ``ctx.scratch["stop"]`` (``KLEarlyStop``) to end the epochs early.
+    5. The source is cleared afterwards if it has ``clear_after``, also after an early stop.
+
+    One call consumes the whole rollout once, whatever the update budget says; a wall-clock budget can still
+    end it between minibatches.
+    """
+
+    def __init__(
+        self,
+        epochs: int = 4,
+        minibatches: int = 4,
+        rollout_stages: Sequence[str] = ("prepare", "pre"),
+        allow_stale_policy: bool = False,
+        seed: int | None = None,
+    ) -> None:
+        if epochs < 1 or minibatches < 1:
+            raise ValueError("need epochs >= 1 and minibatches >= 1")
+        self.epochs, self.minibatches = epochs, minibatches
+        self.rollout_stages = tuple(rollout_stages)
+        self.allow_stale_policy = allow_stale_policy
+        # Without a seed, follow the run's seed (the builder seeds torch first) so each run seed shuffles differently.
+        self.generator = torch.Generator()
+        self.generator.manual_seed(torch.initial_seed() if seed is None else seed)
+
+    def run(self, runner: ProgramRunner, budget: UpdateBudget) -> tuple[int, bool]:
+        source = runner.program.source
+        snapshot = getattr(source, "snapshot", None)
+        if snapshot is None:
+            raise TypeError(f"Epochs needs a source with snapshot()/clear() (RolloutSource), got {type(source)}")
+        recurrent = runner.algo.model.recurrent([m for _, st in runner.plan.steps() for m in st.modules])
+        if recurrent:
+            raise NotImplementedError(
+                f"Epochs trains on single positions; recurrent modules {recurrent} need sequence minibatches"
+            )
+        start = time.monotonic()
+        try:
+            with_context = getattr(source, "snapshot_with_context", None)
+            rollout = snapshot() if with_context is None else with_context(runner.plan.layout.past, budget.rollout_tail)
+            if rollout.batch_size.numel() == 0:
+                return 0, False
+            rollout = rollout.to(runner.algo.device)
+            committed = rollout.get(K.MASK_OBSERVED).bool() if with_context is None else rollout.get(K.INFO_INDEX) >= 0
+            stale = self._check_version(rollout, budget.policy_version, committed)
+            t = rollout.batch_size[1]
+            whole = WindowLayout(past=0, trained=t, future=0)
+            rollout = runner.run_stages(rollout, self.rollout_stages, runner.context(whole))
+            positions = rollout[loss_mask(rollout, whole) & committed]
+            n = positions.batch_size[0]
+            rest = [s for s in runner.plan.stage_order if s not in self.rollout_stages]
+            one = WindowLayout(past=0, trained=1, future=0)
+            scratch: dict = {}
+            done, stopped = 0, False
+            for _ in range(self.epochs):
+                order = torch.randperm(n, generator=self.generator).to(rollout.device)
+                for idx in order.tensor_split(self.minibatches):
+                    if idx.numel() == 0:
+                        continue
+                    if budget.wall_s is not None and time.monotonic() - start >= budget.wall_s:
+                        return done, True
+                    runner.update(positions[idx].unsqueeze(1), stages=rest, layout=one, scratch=scratch)
+                    done += 1
+                    if scratch.get("stop"):
+                        stopped = True
+                        break
+                if stopped:
+                    break
+            runner.add_metrics(
+                {"metric/rollout_positions": float(n), "metric/epochs_stopped": float(stopped), "metric/stale": stale}
+            )
+            return done, stopped
+        finally:
+            if getattr(source, "clear_after", False):
+                source.clear()  # pyright: ignore[reportAttributeAccessIssue]
+
+    def _check_version(self, rollout: TensorDict, version: int | None, committed: Tensor) -> float:
+        versions = rollout.get(K.BEHAVIOR_POLICY_VERSION)[committed]
+        if version is None:  # the learner updated since its last publish: nothing collected is current
+            stale = int(versions.numel())
+        else:
+            stale = int((versions != version).sum())
+        if stale and not self.allow_stale_policy:
+            found = sorted({int(v) for v in versions.unique()})
+            raise StalePolicyError(
+                f"rollout has {stale} records not collected by the learner's current version "
+                f"(learner at {version}, records from {found}); publish after every update and collect afresh, "
+                "or set allow_stale_policy"
+            )
+        return float(stale)
+
+
 class ProgramRunner:
     """A built program: its plan plus everything needed to run one update."""
 
@@ -91,20 +198,23 @@ class ProgramRunner:
         )
         return self.program.source.sample(req)
 
-    def context(self) -> LearnerContext:
+    def context(self, layout: WindowLayout | None = None, scratch: dict | None = None) -> LearnerContext:
         return LearnerContext(
             model=self.algo.model,
             targets=self.algo.targets,
             counters=self.algo.counters.snapshot(),
             source=self.program.source,
-            layout=self.plan.layout,
+            layout=layout or self.plan.layout,
             program=self.name,
             device=self.algo.device,
+            scratch={} if scratch is None else scratch,
         )
 
-    def update(self, batch: TensorDict) -> TensorDict:
-        ctx = self.context()
+    def run_stages(self, batch: TensorDict, stages: Sequence[str], ctx: LearnerContext) -> TensorDict:
+        """Run ``stages`` (in plan order) on ``batch``; ``optimize`` runs the optimize rule."""
         for stage in self.plan.stage_order:
+            if stage not in stages:
+                continue
             if stage == OPTIMIZE:
                 batch = self.program.optimize(batch, ctx)
                 continue
@@ -112,6 +222,18 @@ class ProgramRunner:
             with grad:
                 for step in self.plan.stages[stage]:
                     batch = step(batch, ctx)
+        return batch
+
+    def update(
+        self,
+        batch: TensorDict,
+        stages: Sequence[str] | None = None,
+        layout: WindowLayout | None = None,
+        scratch: dict | None = None,
+    ) -> TensorDict:
+        """One update: every stage (or ``stages``) on ``batch``, counted as an update of this program."""
+        ctx = self.context(layout, scratch)
+        batch = self.run_stages(batch, self.plan.stage_order if stages is None else stages, ctx)
         self.algo.counters.add_update(self.name)
         self._collect(ctx.scalars)
         return batch
@@ -120,6 +242,13 @@ class ProgramRunner:
         for k, v in scalars.items(include_nested=True, leaves_only=True):
             name = "/".join(k) if isinstance(k, tuple) else k
             value = cast(Tensor, v).detach().float()
+            self.metric_sums[name] = self.metric_sums[name] + value if name in self.metric_sums else value
+            self.metric_counts[name] = self.metric_counts.get(name, 0) + 1
+
+    def add_metrics(self, values: Mapping[str, float]) -> None:
+        """Metrics an update loop reports once per call (averaged like step scalars)."""
+        for name, v in values.items():
+            value = torch.tensor(float(v))
             self.metric_sums[name] = self.metric_sums[name] + value if name in self.metric_sums else value
             self.metric_counts[name] = self.metric_counts.get(name, 0) + 1
 

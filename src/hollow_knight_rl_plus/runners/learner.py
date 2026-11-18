@@ -18,6 +18,8 @@ class Learner:
         self.updates_since_publish = 0
 
     def update(self, budget: UpdateBudget) -> UpdateReport:
+        """Run the algorithm; tells it which version it is at, for on-policy checks (05 §4.1)."""
+        budget.policy_version = self.version if self.updates_since_publish == 0 else None
         report = self.algorithm.update(budget)
         self.updates_since_publish += sum(report.updates.values())
         return report

@@ -28,7 +28,7 @@ class SampleRequest:
 |---|---|---|
 | Storage | `buffer.storage` | torchrl `LazyTensorStorage` (RAM), `LazyMemmapStorage` (disk) |
 | Writer | (built into `ReplayBuffer`) | ring; append-only and immutable (datasets) when needed |
-| Sampler | `buffer.sampler` | `AnchorSampler(prioritized, alpha, beta, eps)`: uniform or prioritized anchors over a sum tree (`ops/sum_tree.py`); without replacement (on-policy epochs) in M3 |
+| Sampler | `buffer.sampler` | `AnchorSampler(prioritized, alpha, beta, eps)`: uniform or prioritized anchors over a sum tree (`ops/sum_tree.py`); on-policy epochs read whole rollouts instead (`RolloutSource.snapshot`, 05 §4.1) |
 | Clearing | `buffer.clear_on` | `never` / `after_update` (on-policy) |
 
 **Anchored windows.** A sample is anchored at a record: its first trained position. The window spans `past` records before it and `L − 1 + future` after it. Element `d` is a real record (`mask/observed = True`) only if it belongs to the anchor's episode at `t_anchor + d`. This one rule covers both edges of an episode, unwritten storage, and records the ring has overwritten. Every other element is padding: a copy of the anchor record that steps mask through `mask/observed` (01 §4.2–4.3). Windows are therefore always padded at episode edges, never cut short, so `[B, T]` is fixed and positions next to an episode's start or end are sampled like any other. In particular, the terminal transitions are sampled even with a long n-step margin.
@@ -119,4 +119,4 @@ A dataset is a manifest over episode files. `materialise` loads the stored recor
 
 ## 6. Demonstrations
 
-A `DemoRecorder` runs `FrameSource` + signal sources (and the mod connection, if enabled) + a passive input listener (gamepad or keyboard state polling; it never injects) at the same clock, writes episode files with `input/*` filled from the human's inputs, and sets `action/*` via `ActionCodec.encode` (rows that the codec cannot represent are flagged). Because codecs can be swapped at dataset load time, demos recorded once can feed any codec that can encode them.
+A `DemoRecorder` (`hkrl record`) runs the env in its human input mode: the helper mod injects nothing and reports which inputs the game read as pressed in every frame (read from the game's own input layer, so keyboard and pad alike; M3 chose this over OS-level polling). Records hold them as `input/*`, and the recorder sets each record's `action/*` from the inputs of the tick after it via `ActionCodec.encode`, after the codec's cleaning rules (e.g. left and right in one tick keep the newly pressed one; up or down with nothing that uses a direction is dropped). Rows the codec cannot represent keep their inputs but get the placeholder action and `mask/valid_action = False`. Episode files are tagged `demo`. Because raw inputs are stored and codecs can be swapped at dataset load time, demos recorded once can feed any codec that can encode them.

@@ -127,7 +127,7 @@ Defined in 09 §1.1, together with the import rules between packages: the uv `sr
 | M0 Feasibility (done 2026-11-17, [note](../results/2026-11-17-m0-feasibility.md)) | Background-input matrix (02 §3.4), helper-mod checks (08 §7), WGC on a covered window, pixel HUD signals checked against mod values, unattended reset loop | A written feasibility note choosing default capture, input, reset and clock implementations |
 | M1 Core (done 2026-11-17, [results](../results/2026-11-17-m1-atari-sanity.md)) | `core`, `ops`, data layer, `PipelineAlgorithm`, `SyncDriver`, `MockEnv`, Atari env, **one** baseline preset (Rainbow; PPO follows in M3), `hkrl check` | The preset passes a short Atari sanity check (learns clearly above random on a small set of games within a fixed step budget; not a full reference-curve reproduction); key validation catches miswired presets; the preset × trick matrix runs on `MockEnv` |
 | M2 HK end to end (done 2026-11-18, [results](../results/2026-11-18-m2-hk-end-to-end.md)) | `HKEnv` with the v1 parts chosen in M0, episode files with budgets, evaluation phase, the M1 preset on one scenario | The **acceptance config** passes: reset reliability, usable decisions per second, unattended training duration, no input reaching the user's apps, and evaluation results, each with a threshold set in the run config (`conf/acceptance/`), not in this spec |
-| M3 Breadth | The second baseline preset, its Atari reference curves, demo recorder, offline sources and presets, offline → online phases, recurrent actor path | Same data reused across on-/off-/offline presets; both baselines reproduce reference curves on a few Atari games |
+| M3 Breadth (done 2026-11-18, [results](../results/2026-11-18-m3-breadth.md)) | The second baseline preset, its Atari reference curves, demo recorder, offline sources and presets, offline → online phases, recurrent actor path | Same data reused across on-/off-/offline presets; both baselines reproduce reference curves on a few Atari games |
 | M4 Deferred features | Hybrid codecs, `AsyncDriver`, world-model programs | Each lands with no change to contracts in 01–06 (checked by review) |
 
 Which algorithms, bosses, rates and acceptance thresholds are used at each milestone is run configuration, not part of the spec. The order puts one complete Hollow Knight path (M2) before breadth (M3), so the env, timing and reset contracts are proven on the real game before more methods depend on them.
@@ -135,3 +135,32 @@ Which algorithms, bosses, rates and acceptance thresholds are used at each miles
 ## 7. Open questions
 
 None at the framework level. Remaining unknowns are empirical and belong to M0 (02 §3.4, 08 §7).
+
+Open, to re-discuss once the M3 implementation is finished:
+
+- **Observations from the mod instead of screen capture** (raised 2026-11-18). The helper mod would copy the finished frame, HUD included (e.g. `ScreenCapture.CaptureScreenshotIntoRenderTexture`). It would then downscale it on the GPU and read it back without stalling (`AsyncGPUReadback`). It would hand the result to Python through shared memory, tagged with its game frame number. This would be one more `FrameSource` implementation, so no contract changes. Expected gains are mainly reliability:
+  - exact frame identity (no frame marker, no catch-up misses at reset);
+  - no dependence on window visibility (minimising stops WGC capture today);
+  - far less data moved per frame;
+  - slightly lower latency in realtime evaluation.
+
+  Speed gains are unclear, because M2 was learner-bound and the env's pace is set mostly by the game's own frames and vsync. Profile one step-locked episode first, to see what share of step time capture takes.
+
+  Costs and risks:
+  - more mod complexity (GPU readback under Unity 6 and BepInEx, a versioned shared-memory protocol, recovery);
+  - the image must match what the player sees, including HUD and post-processing. The M0 pixel-signal checks would need redoing against it.
+
+  Structured game state from the mod is a separate question: it is privileged (01 §2), not a replacement for pixels.
+
+- **More actions or input combinations in the HK action set** (raised 2026-11-18, from the first recorded demonstrations). The M2 set has 18 macros. In 3 recorded Hornet fights (1,277 steps), after cleaning inputs that change nothing the macros express (`MacroDiscrete.clean`), 3.5% of steps were still unrepresentable:
+  - air attacks with a direction (`attack+jump+right`, `attack+jump+up`, `attack+jump+right+up`, ...);
+  - the quick-cast button, alone or with up/down (Howling Wraiths, Desolate Dive);
+  - attacks while aiming and moving (`attack+left+up`).
+
+  Adding macros lets demonstrations and the agent use these moves, but every macro also enlarges the action space the agent must explore. Decide together with how demonstrations are used (BC, mixed replay). Raw inputs are stored in `input/*`, so recorded demonstrations can be re-encoded with any new set.
+
+- **Recording the actions the game resolved, not only the buttons held** (raised 2026-11-18). Today the mod reports which buttons each frame reads as pressed, and the codec's cleaning rules guess the rest (e.g. left+right keeps the newly pressed direction). The mod could report, per frame, two things the game already computes:
+  1. **Resolved input:** the movement value the hero actually uses (the game's own resolution of opposite directions), and whether each button was newly pressed or still held. This makes encoding exact and is the right basis for mapping demonstrations to button macros.
+  2. **Effect:** the hero's state transitions: attack started and its direction, dash, jump, spell. This flags presses with no effect, e.g. an attack during its cooldown.
+
+  Cost: two or three fields in the signals snapshot (protocol 0.3.0), encoder and fake-game support, and a short live check. The cleaning rules stay as the fallback for recordings without these fields. Low priority: only demonstration-based methods need it; DQN- and PPO-style presets learn without demonstrations.

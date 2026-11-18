@@ -156,6 +156,7 @@ class ReplayBuffer:
     def _reset_index(self) -> None:
         self._cursor = 0
         self._size = 0
+        self._since_clear = 0  # records written since the last clear (rollouts, 05 §4.1)
         # record identity per slot, kept outside the storage so window checks never touch it
         self._episode = torch.full((self.capacity,), -1, dtype=torch.int64)
         self._t = torch.zeros(self.capacity, dtype=torch.int64)
@@ -176,7 +177,26 @@ class ReplayBuffer:
         self.sampler.on_extend(index, anchor_eligible(records).reshape(n).cpu())
         self._cursor = (self._cursor + n) % self.capacity
         self._size = min(self._size + n, self.capacity)
+        self._since_clear += n
         return index
+
+    @property
+    def since_clear(self) -> int:
+        return self._since_clear
+
+    def contents(self) -> tuple[TensorDict, Tensor]:
+        """Every record written since the last ``clear``, in write order, with its storage index.
+
+        Fails if the ring has overwritten some of them: an on-policy rollout must fit in the buffer.
+        """
+        n = self._since_clear
+        if n > self.capacity:
+            raise RuntimeError(
+                f"{n} records were written since the last clear, more than the capacity {self.capacity}; "
+                "raise buffer.capacity to hold a whole rollout"
+            )
+        index = (self._cursor - n + torch.arange(n)) % self.capacity
+        return self._get(index), index
 
     def sample(self, request: SampleRequest) -> TensorDict:
         b, past = request.batch_size, request.past
@@ -238,6 +258,7 @@ class ReplayBuffer:
         return {
             "cursor": self._cursor,
             "size": self._size,
+            "since_clear": self._since_clear,
             "episode": self._episode.clone(),
             "t": self._t.clone(),
             "sampler": self.sampler.state_dict(),
@@ -247,6 +268,7 @@ class ReplayBuffer:
 
     def load_state_dict(self, sd: dict) -> None:
         self._cursor, self._size = sd["cursor"], sd["size"]
+        self._since_clear = sd.get("since_clear", sd["size"])
         self._episode.copy_(sd["episode"])
         self._t.copy_(sd["t"])
         self.storage.load_state_dict(sd["storage"])

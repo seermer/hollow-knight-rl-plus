@@ -48,7 +48,7 @@ class Phase:
     collect: CollectSpec | None          # actor mode, selector override, what counts as done
     learn: LearnSpec | None              # which programs; update ratio or budget; when allowed
     until: Condition                     # counters-based: env_steps ≥ N, updates ≥ M, wall-clock, metric threshold
-    on_enter: list[str] = ...            # e.g. "clear_buffer", "snapshot", "load_dataset:demo"
+    on_enter: list[str] = ...            # v1: "clear_buffer"; offline -> online uses a dataset program instead of "load_dataset"
     repeat: int | None = None
 
 @dataclass

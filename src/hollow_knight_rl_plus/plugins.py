@@ -27,17 +27,19 @@ def register(ctx: PluginContext) -> None:
     """Built-in components, by registry group (09 §3.3)."""
     from .agent import schedules, selectors
     from .components import after, algorithm, forward, losses, optimize, prepare, reward, targets
+    from .data.datasets import DatasetSource, MixtureSource
     from .data.episodes import EpisodeFileSink
     from .data.replay import AnchorSampler
     from .data.sinks import BufferSink
-    from .data.sources import BufferSource
+    from .data.sources import BufferSource, RolloutSource
     from .envs.atari import atari
     from .envs.base.codecs import MacroDiscrete
     from .envs.base.obs import PixelObs
     from .envs.hk.env import HKEnv
     from .envs.sim.mock import mock
     from .nn.encoders import ConvEncoder
-    from .nn.heads import CategoricalQHead
+    from .nn.heads import CategoricalQHead, PolicyHead, ValueHead
+    from .nn.recurrent import GRUCore
 
     for obj in (atari, mock):
         ctx.component(obj, group="env")
@@ -48,7 +50,7 @@ def register(ctx: PluginContext) -> None:
         ctx.component(obj, group="reward_term")
     for obj in (reward.OnEvent, reward.StepLimit):
         ctx.component(obj, group="termination_rule")
-    for obj in (ConvEncoder, CategoricalQHead):
+    for obj in (ConvEncoder, CategoricalQHead, PolicyHead, ValueHead, GRUCore):
         ctx.component(obj, group="module")
     ctx.component(prepare.StackFrames, group="step", provides=["obs/pixels"])
     ctx.component(prepare.ClipReward, group="step", provides=["reward"])
@@ -56,22 +58,42 @@ def register(ctx: PluginContext) -> None:
     ctx.component(
         prepare.NStepReturn, group="step", provides=["bootstrap/reward", "bootstrap/discount", "bootstrap/offset"]
     )
-    ctx.component(forward.Forward, group="step", provides=["pred/q", "pred/q_logits", "pred/latent"])
+    ctx.component(prepare.LifeLossTerminal, group="step", provides=["terminated"])
+    ctx.component(prepare.NormalizeAdvantage, group="step", provides=["target/advantage"])
+    ctx.component(
+        forward.Forward, group="step", provides=["pred/q", "pred/q_logits", "pred/latent", "pred/logits", "pred/value"]
+    )
+    ctx.component(forward.SequenceForward, group="step")
     ctx.component(targets.CategoricalTarget, group="step", provides=["target/probs"])
+    ctx.component(targets.ComputeValues, group="step", provides=["aux/value_old"])
+    ctx.component(targets.GAE, group="step", provides=["target/advantage", "target/return"])
     ctx.component(losses.CategoricalTDLoss, group="step", provides=["aux/td_error"])
-    for obj in (after.UpdatePriorities, after.TargetUpdate, after.ResetNoise):
+    for obj in (
+        losses.ClippedSurrogate,
+        losses.ValueLoss,
+        losses.EntropyBonus,
+        losses.BehaviorCloning,
+        losses.CQLPenalty,
+    ):
+        ctx.component(obj, group="step")
+    for obj in (after.UpdatePriorities, after.TargetUpdate, after.ResetNoise, after.KLEarlyStop):
         ctx.component(obj, group="step")
     ctx.component(optimize.SingleOptimizer, group="optimize_rule")
     ctx.component(optimize.ClipNorm, group="grad_transform")
+    ctx.component(optimize.ClipValue, group="grad_transform")
     ctx.component(optimize.adam, group="optimizer")
     ctx.component(algorithm.Replay, group="update_loop")
+    ctx.component(algorithm.Epochs, group="update_loop")
     ctx.component(algorithm.PipelineAlgorithm, group="algorithm")
     ctx.component(algorithm.Program, group="program")
     ctx.component(BufferSource, group="data_source")
+    ctx.component(RolloutSource, group="data_source")
+    ctx.component(DatasetSource, group="data_source")
+    ctx.component(MixtureSource, group="data_source")
     ctx.component(BufferSink, group="step_sink")
     ctx.component(EpisodeFileSink, group="step_sink")
     ctx.component(AnchorSampler, group="sampler")
-    for obj in (selectors.Greedy, selectors.EpsilonGreedy, selectors.Uniform):
+    for obj in (selectors.Greedy, selectors.EpsilonGreedy, selectors.Uniform, selectors.Sample):
         ctx.component(obj, group="action_selector")
     for obj in (schedules.Constant, schedules.Linear, schedules.Exponential, schedules.Cosine, schedules.Piecewise):
         ctx.component(obj, group="scalar_schedule")

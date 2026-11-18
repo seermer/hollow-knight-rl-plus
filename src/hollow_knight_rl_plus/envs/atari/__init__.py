@@ -56,6 +56,8 @@ def atari(
 
     Defaults follow Machado et al. (2018): sticky actions 0.25, no life-loss terminals, 108k-frame
     episode cap. Reward is the raw score change; clipping belongs in a learning step (``ClipReward``).
+    ``signals/lives`` carries the lives counter, so learning can treat a life loss as an episode end
+    (``LifeLossTerminal``, what the DQN-family and PPO reference setups do) while episodes stay whole games.
     """
     make = partial(
         _make,
@@ -68,4 +70,4 @@ def atari(
         full_action_space,
         terminal_on_life_loss,
     )
-    return GymAdapter(make, obs_layout="hw", seed=seed)
+    return GymAdapter(make, obs_layout="hw", seed=seed, info_signals={"lives": "lives"})

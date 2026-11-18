@@ -19,6 +19,8 @@ def test_atari_adapter_emits_grayscale_records():
     assert first["obs", "pixels"].shape == (1, 1, 84, 84) and first["is_init"].item()
     rec = env.step(TensorDict({("action", "index"): torch.tensor([0])}, batch_size=[1]))
     assert not rec["is_init"].item() and rec["valid"].item()
+    assert env.record_spec["signals/lives"].meta.privileged  # for learning-time steps (LifeLossTerminal)
+    assert rec["signals", "lives"].item() == first["signals", "lives"].item() == 0  # Pong has no lives
     env.close()
 
 

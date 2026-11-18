@@ -1,0 +1,9 @@
+# Seconds-scale on-policy schedule for wiring tests: two rollouts and one eval episode, no random warm-up.
+phases:
+  - name: train
+    until: {env_steps: 128}
+    collect: {mode: train, target: {steps: 64}}
+    learn: {trigger: every_k_steps, per_trigger: 1}
+  - name: eval
+    until: {phase.episodes: 1}
+    collect: {mode: eval, sinks: [], tags: [eval], target: {episodes: 1}}

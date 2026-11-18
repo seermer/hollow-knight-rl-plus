@@ -1,0 +1,22 @@
+# @package _global_
+# Offline -> online (06 §4: [offline(data), online]): a `pretrain` program learns from episode files (demonstrations
+# or earlier runs) with the main program's pipeline, then `main` keeps training the same model from its own replay.
+# Phases pick the program: learn.programs [pretrain] offline, [main] online (see schedule/offline_online_tiny).
+# hkrl train +experiment=offline_to_online dataset.roots=[outputs/<run>] schedule=<offline then online>
+dataset:
+  roots: ???
+  tags: null
+  exclude_tags: [eval]
+
+algo:
+  programs:
+    pretrain:
+      source:
+        _target_: DatasetSource
+        roots: ${dataset.roots}
+        tags: ${dataset.tags}
+        exclude_tags: ${dataset.exclude_tags}
+        fill_missing: [behavior]
+      loop: ${algo.programs.main.loop}
+      stages: ${algo.programs.main.stages}
+      supports: ${algo.programs.main.supports}

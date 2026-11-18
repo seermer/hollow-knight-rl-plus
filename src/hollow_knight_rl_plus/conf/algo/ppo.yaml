@@ -1,0 +1,65 @@
+# @package _global_
+# PPO (Schulman et al. 2017) as the reference implementations run it on Atari (Huang et al. 2022, "The 37
+# implementation details of PPO"): shared Nature-CNN torso with orthogonal init, GAE, clipped value loss,
+# advantage normalisation per minibatch, gradient-norm clipping at 0.5.
+# On-policy: use a schedule without a random warm-up phase (e.g. schedule=tiny_onpolicy, atari_ppo); every
+# rollout must be collected by the policy that learns from it.
+model:
+  acting: [encoder, policy_head]
+  modules:
+    encoder:
+      _target_: ConvEncoder
+      hidden: 512
+      init: orthogonal
+      in_keys: [obs/pixels]
+      out_keys: [pred/latent]
+    policy_head:
+      _target_: PolicyHead
+      num_actions: ${env_info.num_actions}
+      in_keys: [pred/latent]
+      out_keys: [pred/logits]
+    value_head: {_target_: ValueHead, in_keys: [pred/latent], out_keys: [pred/value]}
+
+buffer:
+  capacity: 16384              # must hold a whole rollout
+  storage: memory
+
+sinks:
+  replay: {_target_: BufferSink, commit: step}
+
+actor:
+  selector: {_target_: Sample}
+  device: cpu
+  publish_every: 1             # every rollout is collected by the weights that learn from it
+
+algo:
+  algorithm: {_target_: PipelineAlgorithm}
+  programs:
+    main:
+      source: {_target_: RolloutSource}
+      loop: {_target_: Epochs, epochs: 4, minibatches: 4}
+      stage_order: [prepare, pre, minibatch, forward, losses, optimize, after]
+      stage_kinds:
+        pre: {no_grad: true, losses: false}
+        minibatch: {no_grad: true, losses: false}
+      stages:
+        prepare:
+          frames: {_target_: StackFrames, k: 4, acting: true}
+          clip: {_target_: ClipReward, low: -1.0, high: 1.0}
+        pre:
+          values: {_target_: ComputeValues, modules: [encoder, value_head]}
+          adv: {_target_: GAE, gamma: 0.99, lam: 0.95}
+        minibatch:
+          adv_norm: {_target_: NormalizeAdvantage}
+        forward:
+          online: {_target_: Forward, modules: [encoder, policy_head, value_head]}
+        losses:
+          policy: {_target_: ClippedSurrogate, clip: 0.1}
+          value: {_target_: ValueLoss, clip: 0.1}
+          entropy: {_target_: EntropyBonus}
+        optimize:
+          _target_: SingleOptimizer
+          optimizer: {_target_: adam, lr: 2.5e-4, eps: 1.0e-5}
+          weights: {value: 0.5, entropy: 0.01}
+          grad_transforms:
+            clip: {_target_: ClipNorm, max_norm: 0.5}

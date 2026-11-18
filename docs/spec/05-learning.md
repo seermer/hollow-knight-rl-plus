@@ -115,7 +115,7 @@ class UpdateLoop(Protocol):
 |---|---|
 | `Replay` | For each of `budget.n` updates: sample → prepare → forward → targets → losses → optimize → after |
 | `Epochs(epochs, minibatches, rollout_stages)` | On-policy lifecycle, §4.1 |
-| `Sequence(burn_in)` | Like `Replay` with window/burn-in handling for recurrent modules |
+| `Sequence(burn_in)` | Like `Replay` with window/burn-in handling for recurrent modules. M3 realises it as `Replay` with `trained: L` and a `SequenceForward(modules, burn_in)` step that unrolls each window from its stored state (targets: `CategoricalTarget(sequence=true)`); no separate loop was needed |
 
 `UpdateBudget` comes from the schedule (06): a number of updates, a time limit, or both. The loop reports what it did.
 

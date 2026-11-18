@@ -1,4 +1,4 @@
-# HKRLBridge protocol 0.1.0
+# HKRLBridge protocol 0.2.0
 
 Wire protocol between the helper mod (C#, `mods/HKRLBridge/src`) and the Python client
 (`hollow_knight_rl_plus.envs.hk.mod.ModConnection`). Spec context: 08-helper-mod §3.
@@ -73,8 +73,12 @@ the game. If no client says `hello` within `recovery_grace_s`, every role is tur
 | `signals.snapshot` | one `signals` message now |
 
 `signals`: `time` (scaled game time), `time_scale`, `scene`, `hero {hp, hp_max, hp_blue, mp, mp_reserve, x, y, vx,
-vy, state, dead, accepting_input}`, `enemies [{id, name, hp, x, y}]`. A pushed snapshot with `frame = F` is the state
-that frame F renders.
+vy, state, dead, accepting_input}`, `enemies [{id, name, hp, x, y}]`, `input [names]`. A pushed snapshot with
+`frame = F` is the state that frame F renders.
+
+`input` (0.2.0) lists the logical inputs the hero's action set reads as pressed in that frame, whoever pressed them:
+the player's keyboard or pad while the input role is off (demonstrations), the mod's timeline while it is on. A
+press shorter than a frame is not seen; the game does not see it either.
 
 Events (pushed as `{"type": "event", "name": ...}`): `hero_damaged {amount, hp, hp_blue}`, `hero_died {cause}`,
 `enemy_hit {id, name, damage, hp}`, `enemy_died {id, name}`, `scene {scene}`, `soft_pause {reason}`, `soft_resume`.

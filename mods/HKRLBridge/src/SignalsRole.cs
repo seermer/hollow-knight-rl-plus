@@ -66,6 +66,7 @@ namespace HKRLBridge
                 ["time_scale"] = Time.timeScale,
                 ["scene"] = USceneManager.GetActiveScene().name,
                 ["hero"] = Hero(),
+                ["input"] = InputRole.Pressed(),
             };
             if (_enemies) msg["enemies"] = Enemies();
             return msg;

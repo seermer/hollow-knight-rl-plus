@@ -69,6 +69,9 @@ class ActorHistory:
     def clear(self) -> None:
         self._records.clear()
 
+    def __len__(self) -> int:
+        return len(self._records)
+
     def push(self, record: TensorDict) -> None:
         """``record``: one ``[1]``-batched step record. A record with ``is_init`` starts a new episode."""
         if bool(record.get(K.IS_INIT).reshape(-1)[0]):
@@ -95,7 +98,13 @@ class Actor:
         action_spec: Composite,
         device: str | torch.device = "cpu",
         seed: int | None = None,
+        recurrent_on_sync: str = "defer",
     ) -> None:
+        if recurrent_on_sync not in ("defer", "keep"):
+            raise ValueError(
+                f"recurrent_on_sync {recurrent_on_sync!r}: use defer or keep (recompute is not implemented)"
+            )
+        self.recurrent_on_sync = recurrent_on_sync
         self.model = copy.deepcopy(model).to(device).eval()
         self.model.requires_grad_(False)
         self.model.set_exploration(False)  # matches the initial mode, "eval"
@@ -111,6 +120,10 @@ class Actor:
             self.rng.manual_seed(seed)
         self.policy_version = -1
         self.mode = "eval"
+        # recurrent state (04 §1.1, §4.3): carried between steps, reset at episode starts, never checkpointed
+        self.state_keys = [k for k, _ in self.model.state_spec(self.modules).leaves()]
+        self.carry = self.model.initial_state((1,), self.modules)
+        self._pending: WeightsPacket | None = None
 
     def set_mode(self, mode: str) -> None:
         """``train``: noisy layers active and resampled every step (NoisyNet exploration);
@@ -137,8 +150,29 @@ class Actor:
 
     def reset(self) -> None:
         self.history.clear()
+        self._start_episode()
+
+    def state(self) -> TensorDict:
+        """The carried recurrent state (``state/*``, batch ``[1]``): what a record without a decision, such as an
+        episode's final record, stores as the state before it. Empty for stateless models."""
+        return self.carry.clone()
+
+    def _start_episode(self) -> None:
+        self.carry = self.model.initial_state((1,), self.modules)
+        if self._pending is not None:
+            packet, self._pending = self._pending, None
+            self._apply(packet)
 
     def load_weights(self, packet: WeightsPacket) -> None:
+        """Stateless models apply a packet at once. Recurrent ones, with ``recurrent_on_sync: defer`` (default),
+        keep a packet that arrives mid-episode until the next episode starts, so one episode's hidden states all
+        come from one set of weights (04 §4.3); ``keep`` applies it now."""
+        if self.state_keys and self.recurrent_on_sync == "defer" and len(self.history) > 0:
+            self._pending = packet
+            return
+        self._apply(packet)
+
+    def _apply(self, packet: WeightsPacket) -> None:
         state = packet.state
         targets = self._weight_targets()
         if targets is not None and all(k in targets and targets[k].shape == v.shape for k, v in state.items()):
@@ -164,7 +198,13 @@ class Actor:
 
     @torch.inference_mode()
     def act(self, record: TensorDict, counters: CounterSnapshot) -> TensorDict:
-        """``record``: the current ``[1]`` step record. Returns ``action/*`` and ``behavior/*`` (batch ``[1]``)."""
+        """``record``: the current ``[1]`` step record. Returns ``action/*``, ``behavior/*`` and, for recurrent
+        models, ``state/*`` (the state before this step, which replay stores for burn-in; 01 §1.1), batch ``[1]``."""
+        if self.state_keys:
+            if bool(record.get(K.IS_INIT).reshape(-1)[0]):
+                self._start_episode()
+            record = record.clone(recurse=False)
+            record.update(self.carry.to(record.device))
         self.history.push(record)
         window = self.history.window().to(self.device)
         if self.mode == "train":
@@ -176,4 +216,8 @@ class Actor:
         td = self.model.run(td, self.modules)
         out = self.selector(td, ActorContext(counters=counters, action_spec=self.action_spec, rng=self.rng))
         out.set(K.BEHAVIOR_POLICY_VERSION, torch.full(out.batch_size, self.policy_version, dtype=torch.int64))
+        if self.state_keys:
+            out.update(self.carry.to(out.device))
+            nxt = TensorDict({k: td.get(("next_state", *k[1:])) for k in self.state_keys}, batch_size=td.batch_size)
+            self.carry = nxt.to("cpu")
         return out.to("cpu")

@@ -1,0 +1,21 @@
+# @package _global_
+# PPO on Atari in the reference setting (CleanRL ppo_atari.py / baselines PPO, Huang et al. 2022): NoFrameskip-v4
+# games (no sticky actions), life loss ends an episode for learning, rewards clipped, 10M agent steps (40M frames).
+# Differences kept: one env instead of 8 (rollouts are 1024 steps of one env, not 8 x 128), no FireReset, the
+# frame stack does not restart at a life loss, 108k-frame episode cap.
+# hkrl train +experiment=atari_ppo env.game=Breakout
+defaults:
+  - override /env: atari
+  - override /algo: ppo
+  - override /schedule: atari_ppo
+
+env:
+  sticky_actions: 0.0
+algo:
+  programs:
+    main:
+      stages:
+        prepare:
+          life: {_target_: LifeLossTerminal}
+        optimize:
+          lr_scale: {_target_: Linear, start: 1.0, end: 0.0, steps: 10000000}

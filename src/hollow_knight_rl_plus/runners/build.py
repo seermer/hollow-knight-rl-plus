@@ -8,7 +8,10 @@ resolution and field checks, construction, validation. Components are reached th
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
+import json
+import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,6 +44,7 @@ SLOT_GROUPS: tuple[tuple[str, str], ...] = (
     ("algo.programs.*.stages.optimize", "optimize_rule"),
     ("algo.programs.*.stages.optimize.optimizer", "optimizer"),
     ("algo.programs.*.stages.optimize.grad_transforms.*", "grad_transform"),
+    ("algo.programs.*.stages.optimize.lr_scale", "scalar_schedule"),
     ("algo.programs.*.stages.*.*", "step"),
     ("actor.selector", "action_selector"),
     ("schedule.phases.#.collect.selector", "action_selector"),
@@ -194,6 +198,12 @@ def build_run(
         resolve_targets({"actor": {"selector": node}}, registry)
         selectors[name] = _make(node)
     spec = record_spec(env.record_spec, env.action_spec, selectors.values())
+    # recurrent state the actor carries is stored with every record (04 §1.1); read from the model config
+    model_node = _resolved(d, "model") or {}
+    resolve_targets({"model": model_node}, registry)
+    state = _build_model(model_node)
+    state = state.state_spec(state.acting)
+    spec = spec.merge(state)
     stored = replay_spec(spec, _resolved(d, "buffer") or {})
     source_specs = {}
     for pname in d.get("algo", {}).get("programs", {}) or {}:
@@ -229,9 +239,15 @@ def build_run(
     dev = _device(device or run.get("device", "auto"))
     counters = Counters()
     model = _build_model(resolved.get("model", {}))
+    if model.state_spec(model.acting) != state:
+        raise BuildError(
+            "model: a pass-2 patch changed the recurrent state of acting modules after the record spec was "
+            "described; patch model.modules in pass 1 (config conditions only, 07 §2)"
+        )
     buffer = _build_buffer(resolved.get("buffer", {}), stored, seed=run.get("seed"))
+    meta = run_meta(resolved, output_dir)
     sinks = {
-        n: _make(node, buffer=buffer, output_dir=output_dir)
+        n: _make(node, buffer=buffer, output_dir=output_dir, run_meta=meta)
         for n, node in (resolved.get("sinks") or {}).items()
         if node is not None
     }
@@ -263,11 +279,24 @@ def build_run(
         seed=run.get("seed"),
         publish_every=int(actor.get("publish_every", 1)),
         phase_selectors=[s for n, s in selectors.items() if n != "actor"],
+        recurrent_on_sync=str(actor.get("recurrent_on_sync", "defer")),
     )
     schedule = _build_schedule(resolved.get("schedule", {}), selectors)
     runner.driver.health_every_s = float(run.get("health_every_s", 60.0))
     runner.driver.validate(schedule, env.can_park)
     return Build(resolved, runner, schedule, algorithm, spec, applied)
+
+
+def build_env(cfg: DictConfig | dict, registry: Registry, **overrides: Any) -> Any:
+    """Only the env of a run config (e.g. for ``hkrl record``), with ``overrides`` set on its node."""
+    raw = cfg if isinstance(cfg, dict) else OmegaConf.to_container(cfg, resolve=False)
+    assert isinstance(raw, dict)
+    node = _resolved(copy.deepcopy(raw), "env")
+    if not isinstance(node, dict):
+        raise BuildError("env: missing")
+    node.update(overrides)
+    resolve_targets({"env": node}, registry)
+    return _make(node)
 
 
 def _build_model(node: Mapping) -> Model:
@@ -327,7 +356,7 @@ def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry):
         raise BuildError(f"{where}.stages.optimize: missing optimize rule")
     program_cls = registry.resolve("Program", "program")
     return program_cls(
-        source=_make(node["source"], buffer=buffer),
+        source=_build_source(node["source"], buffer),
         stages=stages,
         optimize=optimize,
         loop=_make(node["loop"]),
@@ -336,6 +365,45 @@ def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry):
         supports=tuple(node.get("supports", ())),
         trained=int(node.get("trained", 1)),
     )
+
+
+def _build_source(node: Mapping, buffer: Any) -> Any:
+    """A program's data source. Sources that combine others (``sources: {name: {_target_: ...}}``, e.g.
+    ``MixtureSource``) get their parts built first; every source may take the run's buffer and its stored record
+    spec (``record_spec``, e.g. for a dataset to load episodes into)."""
+    node = dict(node)
+    parts = node.get("sources")
+    if isinstance(parts, Mapping) and parts and all(isinstance(p, Mapping) and "_target_" in p for p in parts.values()):
+        node.pop("sources")
+        return _make(node, sources={n: _build_source(p, buffer) for n, p in parts.items()})
+    return _make(node, buffer=buffer, record_spec=buffer.spec)
+
+
+def _git_commit() -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], check=False, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
+def run_meta(resolved: Mapping, output_dir: str | None) -> dict:
+    """What episode files record about the run that wrote them (03 §4 ``meta.json``): env and game or scenario,
+    seed, code version and a hash of the resolved config, so datasets can filter and trace episodes."""
+    env = resolved.get("env") or {}
+    scenario = env.get("scenario")
+    blob = json.dumps(resolved, sort_keys=True, default=str).encode()
+    return {
+        "output_dir": output_dir,
+        "env": env.get("_target_"),
+        "game": env.get("game"),
+        "scenario": dict(scenario) if isinstance(scenario, Mapping) else scenario,
+        "seed": (resolved.get("run") or {}).get("seed"),
+        "git_commit": _git_commit(),
+        "config_hash": hashlib.sha256(blob).hexdigest()[:16],
+    }
 
 
 def _build_schedule(node: Mapping, selectors: Mapping[str, Any]) -> list[Phase]:
@@ -351,5 +419,5 @@ def _build_schedule(node: Mapping, selectors: Mapping[str, Any]) -> list[Phase]:
             )
         if p.get("learn") is not None:
             learn = LearnSpec(**p["learn"])
-        phases.append(Phase(p["name"], p["until"], collect, learn))
+        phases.append(Phase(p["name"], p["until"], collect, learn, tuple(p.get("on_enter") or ())))
     return phases

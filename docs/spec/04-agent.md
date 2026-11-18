@@ -148,4 +148,4 @@ A method that needs historical representations (e.g. importance ratios against o
 |---|---|
 | `defer` (default) | Packets that arrive mid-episode are applied at the next episode start |
 | `keep` | Apply now and keep the hidden state produced by the old weights; `behavior/policy_version` changes mid-episode |
-| `recompute` | Apply now and rebuild the hidden state by running the new weights over `ActorHistory` (requires `W ≥ burn_in`) |
+| `recompute` | Apply now and rebuild the hidden state by running the new weights over `ActorHistory` (requires `W ≥ burn_in`); not implemented in v1 |
