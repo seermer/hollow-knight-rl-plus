@@ -35,15 +35,6 @@ def test_padding_counts_as_missing_context():
     assert ctx[0].tolist() == [False, True, True, True]
 
 
-def test_stale_frames_in_the_stack_remove_context():
-    stale = torch.tensor([[False, True, False, False, False]])
-    _, ctx = stack_frames(frames_of([0, 1, 2, 3, 4]), torch.zeros(1, 5, dtype=torch.bool), k=2, stale=stale)
-    assert ctx[0].tolist() == [False, False, False, True, True]  # t=1 is stale; t=2 stacks it
-    is_init = torch.tensor([[False, False, True, False, False]])  # stale frame of a previous episode is not used
-    _, ctx = stack_frames(frames_of([0, 1, 2, 3, 4]), is_init, k=2, stale=stale)
-    assert ctx[0].tolist() == [False, False, True, True, True]
-
-
 def test_k1_is_identity():
     f = torch.randn(2, 4, 3, 5, 5)
     out, ctx = stack_frames(f, torch.zeros(2, 4, dtype=torch.bool), k=1)

@@ -36,7 +36,7 @@ Key = str | tuple[str, ...]          # normalised to tuple[str, ...] internally
 | `loss/*` | loss steps | Scalar losses; every key under `loss/` is summed by the default optimize rule unless the rule says otherwise. Stored in the unbatched `ctx.scalars`, not in the `[B, T]` batch (05 §3) |
 | `metric/*` | any step | Scalars to log; never back-propagated. Stored like `loss/*` |
 | `aux/*` | any step | Free namespace for tricks to pass intermediate data between their own steps |
-| `extra/*` | env hooks | Free persisted namespace for env hooks (e.g. a path to native-resolution video, debug overlays) |
+| `extra/*` | env hooks | Free persisted namespace for env hooks (e.g. debug overlays) |
 
 Rules:
 
@@ -154,7 +154,7 @@ Each prepare step that restricts positions writes its own leaf `mask/loss/<step 
 
 ### 4.3 Missing data inside an episode
 
-Records keep their original `t` everywhere: in replay, in episode files and when datasets are materialised. Records are never dropped from the middle of an episode to close a gap, because joining the surviving neighbours would manufacture transitions between non-adjacent decisions. A stale record (02 §2.1) has `time/stale = True`. Any position whose reach (§5) includes a record lacking a key the step needs, or a stale observation, gets `mask/loss = False`, and samplers do not anchor trained positions there.
+Records keep their original `t` everywhere: in replay, in episode files and when datasets are materialised. Records are never dropped from the middle of an episode to close a gap, because joining the surviving neighbours would manufacture transitions between non-adjacent decisions. Any position whose reach (§5) includes a record lacking a key the step needs gets `mask/loss = False`, and samplers do not anchor trained positions there.
 
 ### 4.4 Invalid records
 

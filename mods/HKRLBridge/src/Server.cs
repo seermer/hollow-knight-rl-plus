@@ -32,8 +32,7 @@ namespace HKRLBridge
         private static readonly double QpcFreq = QueryPerformanceFrequency(out long f) ? f : 1.0;
 
         /// <summary>
-        /// Raw QueryPerformanceCounter in seconds: the same clock as Python's time.perf_counter() and WGC frame
-        /// times. (Mono's Stopwatch is relative to process start, so it cannot be compared across processes.)
+        /// Raw QueryPerformanceCounter in seconds: the same clock as Python's time.perf_counter(). (Mono's Stopwatch is relative to process start, so it cannot be compared across processes.)
         /// </summary>
         internal static double Qpc()
         {

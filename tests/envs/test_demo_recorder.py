@@ -75,7 +75,7 @@ def test_recorded_demonstrations_use_the_agents_actions(tmp_path):
 
 
 def test_a_failure_while_opening_still_closes_the_env(tmp_path):
-    """The env may have launched the game before failing (e.g. capture unavailable): it must still be closed."""
+    """The env may have launched the game before failing (e.g. no frame ring): it must still be closed."""
     import pytest
 
     g = FakeGame()
@@ -83,13 +83,13 @@ def test_a_failure_while_opening_still_closes_the_env(tmp_path):
     try:
         env = FakeHKEnv(g, input_mode="human")
 
-        def broken(hwnd):
-            raise ModuleNotFoundError("no capture backend")
+        def broken():
+            raise OSError("no frame ring")
 
-        env._open_capture = broken
+        env._open_frames = broken
         env.close = lambda: closed.append(True)
         sink = EpisodeFileSink(root=str(tmp_path), keep_last=100, min_free_gb=0.0)
-        with pytest.raises(ModuleNotFoundError):
+        with pytest.raises(OSError):
             DemoRecorder(env, [sink], episodes=1).run()
     finally:
         g.close()

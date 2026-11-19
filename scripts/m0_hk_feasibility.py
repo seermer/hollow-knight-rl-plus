@@ -1,10 +1,11 @@
 """M0 feasibility checks on the real game (spec 02 §3.4, 08 §7), with the helper mod route.
 
-Launches the game through the isolated BepInEx tree, then measures: focus and background running, covered and
-minimised capture, input while unfocused, signal alignment and latency, step-locked stepping and render ->
-capture latency, physics consistency across clock modes, the park (soft pause) state, and N consecutive resets.
+Launches the game through the isolated BepInEx tree, then measures: focus and background running, frames from
+the mod while covered and minimised, input while unfocused, signal alignment and latency, step-locked stepping and
+the stepped frame's latency, physics consistency across clock modes, the park (soft pause) state, and N
+consecutive resets.
 
-    uv run --extra hk python scripts/m0_hk_feasibility.py [--resets 100] [--park-s 30] [--scene GG_Hornet_1]
+    uv run python scripts/m0_hk_feasibility.py [--resets 100] [--park-s 30] [--scene GG_Hornet_1]
 
 Results are printed and written to outputs/m0/<timestamp>.json. Requires: Steam running, BepInEx 5 in the
 game folder, the mod installed (python -m hollow_knight_rl_plus.envs.hk.install), and save slot 1 in the
@@ -26,11 +27,10 @@ from pathlib import Path
 
 import numpy as np
 
-from hollow_knight_rl_plus.envs.hk.capture import FrameTimeout, WgcFrameSource
-from hollow_knight_rl_plus.envs.hk.hud import MaskCounter
 from hollow_knight_rl_plus.envs.hk.install import Layout, find_game_dir
 from hollow_knight_rl_plus.envs.hk.launcher import GameLauncher, log_tail
 from hollow_knight_rl_plus.envs.hk.mod import ModConnection, ModError
+from hollow_knight_rl_plus.envs.hk.mod_frames import FrameTimeout, ModFrameSource
 
 ROLES = ["background", "input", "signals", "time", "reset"]
 user32 = ctypes.WinDLL("user32")
@@ -62,7 +62,7 @@ class Session:
         self.layout = Layout(find_game_dir())
         self.launcher = GameLauncher(self.layout)
         self.mod = ModConnection(port=self.launcher.options.port)
-        self.cap: WgcFrameSource | None = None
+        self.cap: ModFrameSource | None = None
         self.sig = self.mod.subscribe("signals")
         self.ev = self.mod.subscribe("event")
         self.r: dict = {}
@@ -86,9 +86,10 @@ class Session:
     def launch(self):
         t0 = time.perf_counter()
         self.launcher.start()
-        hello = self.mod.open(ROLES, {"mute": True, "realtime_fps": 60, "max_block_s": 2.0})
+        share = {"color": "gray", "size": [90, 160]}
+        hello = self.mod.open(ROLES, {"mute": True, "realtime_fps": 60, "max_block_s": 2.0, "frame_share": share})
         t_hello = time.perf_counter() - t0
-        hwnd = self.launcher.send_to_back()
+        self.hwnd = self.launcher.send_to_back()
         time.sleep(3)
         self.r["launch"] = {
             "hello_after_s": round(t_hello, 2),
@@ -100,45 +101,43 @@ class Session:
         t1 = time.perf_counter()
         self.req({"type": "reset.load_save", "slot": 1}, timeout=150)
         self.r["launch"]["load_save_s"] = round(time.perf_counter() - t1, 2)
-        self.cap = WgcFrameSource(hwnd)
-        self.cap.record_arrivals = True
+        self.cap = ModFrameSource(hello["frame_share"])
         self.cap.open()
         rep, dt = self.boss()
         self.r["launch"]["first_boss_reset_s"] = round(dt, 2)
         self.r["launch"]["bosses"] = rep["bosses"]
         self.req({"type": "signals.subscribe", "every": 1})
 
-    def background_and_capture(self):
+    def background(self):
         self.sig.drain()
-        self.cap.arrivals.clear()
+        n0 = self.cap.latest().index
         time.sleep(3.0)
-        snaps, arr = self.sig.drain(), list(self.cap.arrivals)
+        snaps, shared = self.sig.drain(), self.cap.latest().index - n0
         frames = [s["frame"] for s in snaps]
         f1 = self.cap.latest()
         time.sleep(0.5)
         f2 = self.cap.latest()
-        changed = float(np.mean(np.abs(f1.pixels[..., :3].astype(np.int16) - f2.pixels[..., :3].astype(np.int16))))
+        changed = float(np.mean(np.abs(f1.pixels.astype(np.int16) - f2.pixels.astype(np.int16))))
         focused = self.req({"type": "query"})["focused"]
         res = {
             "focused": focused,
             "game_fps": round(len(snaps) / 3.0, 1),
             "signal_frame_gaps": sum(b - a != 1 for a, b in itertools.pairwise(frames)),
-            "capture_fps_covered": round(len(arr) / 3.0, 1),
-            "capture_size": list(f2.pixels.shape),
+            "mod_frames_per_s_covered": round(shared / 3.0, 1),
+            "frame_size": list(f2.pixels.shape),
             "mean_abs_pixel_change_0p5s": round(changed, 2),
             "mod_to_python_latency": summary([s["rx"] - s["qpc"] for s in snaps]),
-            "capture_timestamp_minus_arrival": summary([c - a for c, a in arr]),
+            "frame_end_to_arrival": summary([f2.t_arrival - f2.t_capture]),
         }
-        # minimised: capture stops, the game must keep simulating, and the state must be detectable
-        hwnd = self.cap.hwnd
+        # minimised: the game must keep simulating, and the mod keep sharing frames
+        hwnd = self.hwnd
         user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
         time.sleep(0.5)
         self.sig.drain()
-        n0 = len(self.cap.arrivals)
+        n0 = self.cap.latest().index
         time.sleep(2.0)
         res["minimised"] = {
-            "detected": self.cap.minimised(),
-            "capture_frames_in_2s": len(self.cap.arrivals) - n0,
+            "mod_frames_in_2s": self.cap.latest().index - n0,
             "game_frames_in_2s": len(self.sig.drain()),
         }
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
@@ -175,7 +174,7 @@ class Session:
         self.boss()
         rep = self.req({"type": "time.mode", "mode": "step_locked", "fps": 60})
         reached = [rep["reached"]]
-        lat_arrival, lat_capture, extra_frames, game_dt = [], [], [], []
+        lat_arrival, lat_written, extra_frames, wrong_frame, game_dt = [], [], [], 0, []
         last = self.cap.latest().index
         for _ in range(40):
             rep = self.req({"type": "time.step", "frames": 4})
@@ -184,7 +183,8 @@ class Session:
             try:
                 f = self.cap.next_after(last, timeout=0.5)
                 lat_arrival.append(f.t_arrival - t_done)
-                lat_capture.append(f.t_capture - t_done)
+                lat_written.append(f.t_written - t_done)
+                wrong_frame += int(f.game_frame != rep["reached"])
                 last = f.index
             except FrameTimeout:
                 lat_arrival.append(float("nan"))
@@ -206,8 +206,9 @@ class Session:
         self.r["step_locked"] = {
             "frames_per_step": sorted(set(steps)),
             "game_dt_per_frame": sorted({round(x, 5) for x in game_dt})[:5],
-            "stepped_to_capture_arrival": summary(good),
-            "stepped_to_capture_timestamp": summary([x for x in lat_capture if not math.isnan(x)]),
+            "stepped_to_frame_arrival": summary(good),
+            "stepped_to_frame_written": summary(lat_written),
+            "frames_not_showing_the_stepped_frame": wrong_frame,
             "steps_without_new_frame": len(lat_arrival) - len(good),
             "new_frames_while_blocked_max": max(extra_frames),
             "soft_pause_after_max_block": [round(e["qpc"] - t0, 2) for e in soft],
@@ -272,7 +273,7 @@ class Session:
         n0 = self.cap.latest().index
         time.sleep(self.args.park_s)
         b = self.snapshot()
-        frames_captured = self.cap.latest().index - n0
+        frames_shared = self.cap.latest().index - n0
         self.req({"type": "time.resume"})
         time.sleep(1.0)
         c = self.snapshot()
@@ -281,53 +282,8 @@ class Session:
             "game_time_advanced_s": round(b["time"] - a["time"], 4),
             "hero_unchanged": a["hero"]["hp"] == b["hero"]["hp"] and abs(a["hero"]["x"] - b["hero"]["x"]) < 0.05,
             "enemies_hp_unchanged": [e["hp"] for e in a["enemies"]] == [e["hp"] for e in b["enemies"]],
-            "frames_captured_while_parked": frames_captured,
+            "frames_shared_while_parked": frames_shared,
             "game_time_after_resume_1s": round(c["time"] - b["time"], 3),
-        }
-
-    def hud(self):
-        """Pixel mask count against the mod's health, while the hero takes real hits."""
-        self.boss()
-        time.sleep(1.0)
-        hp_max = self.snapshot()["hero"]["hp_max"]
-        counter, t_cal = None, time.perf_counter()
-        while counter is None:  # the masks animate in after the scene transition
-            frame = self.cap.latest().pixels
-            try:
-                counter = MaskCounter.calibrate(frame, expected=hp_max)
-            except ValueError:
-                if time.perf_counter() - t_cal > 6:
-                    import cv2
-
-                    cv2.imwrite("outputs/m0/hud_calibration_failed.png", frame)
-                    raise
-                time.sleep(0.2)
-        hud_ready_s = round(time.perf_counter() - t_cal + 1.0, 1)
-        rng = random.Random(1)
-        pairs, last_hit = [], -1.0
-        self.ev.drain()
-        deadline = time.perf_counter() + 60
-        while time.perf_counter() < deadline:
-            if any(e["name"] == "hero_damaged" for e in self.ev.drain()):
-                last_hit = time.perf_counter()
-            if time.perf_counter() - last_hit > 0.8:  # HUD animation settled
-                s = self.snapshot()["hero"]
-                if s["dead"]:
-                    break
-                pairs.append((s["hp"], counter.count(self.cap.latest().pixels)))
-            key = rng.choice(["left", "right", "right", "jump", "attack"])
-            self.timeline([(0.0, key, 1.0), (0.2, key, 0.0)])
-            time.sleep(0.25)
-            if pairs and pairs[-1][0] <= 1:
-                break
-        agree = sum(a == b for a, b in pairs)
-        self.r["hud"] = {
-            "masks_found": len(counter.centers),
-            "hud_ready_after_reset_s": hud_ready_s,
-            "samples": len(pairs),
-            "agreement": round(agree / len(pairs), 3) if pairs else None,
-            "hp_values_seen": sorted({a for a, _ in pairs}),
-            "mismatches": [p for p in pairs if p[0] != p[1]][:10],
         }
 
     def resets(self):
@@ -375,7 +331,7 @@ def main():
     ap.add_argument("--park-s", type=float, default=30.0)
     ap.add_argument("--scene", default="GG_Hornet_1")
     ap.add_argument(
-        "--only", nargs="*", default=None, help="subset of: background input step_locked physics park hud resets"
+        "--only", nargs="*", default=None, help="subset of: background input step_locked physics park resets"
     )
     args = ap.parse_args()
     s = Session(args)
@@ -383,12 +339,12 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
         s.launch()
-        for name in ["background", "input", "step_locked", "physics", "park", "hud", "resets"]:
+        for name in ["background", "input", "step_locked", "physics", "park", "resets"]:
             if args.only and name not in args.only:
                 continue
             t = time.perf_counter()
             try:
-                getattr(s, {"background": "background_and_capture", "input": "input_unfocused"}.get(name, name))()
+                getattr(s, {"input": "input_unfocused"}.get(name, name))()
             except Exception as e:  # noqa: BLE001 - keep going; record what failed
                 s.r[name] = {"error": f"{type(e).__name__}: {e}"}
             print(f"[{name}] {time.perf_counter() - t:.1f}s", json.dumps(s.r.get(name))[:2000], flush=True)

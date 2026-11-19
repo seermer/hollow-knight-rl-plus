@@ -13,7 +13,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12. CUDA wheels come from
 `pyproject.toml`).
 
 ```bash
-uv sync                          # add --extra hk --extra tb for Hollow Knight and the live dashboard
+uv sync                          # add --extra tb for the live dashboard
 ```
 
 ## Commands
@@ -65,9 +65,11 @@ While a Hollow Knight run trains, use the PC normally. The game window opens in 
 with Alt+Tab. After that it sits behind other windows and keyboard
 or mouse input never reaches it. Watching it in focus is fine; training then runs at about normal game speed
 (the display caps it) instead of about 3x. Minimising it is fine, for the whole run: the helper mod hands frames to
-Python directly, so play and resets go on and the window stays minimised. With screen capture
-(`env/frames=wgc`) minimising stops capture, drops the current episode as invalid, and the next
-reset restores the window. Keep the PC from sleeping.
+Python directly, so play and resets go on and the window stays minimised. Keep the PC from sleeping.
+
+What the agent sees is set in `env.obs` and prepared by the mod on the GPU, in this order: crop to a box
+(`crop: [x, y, w, h]` in screen pixels), resize (`size: [height, width]`), gray or RGB (`color`), then pad
+(`pad: [height, width]`, `pad_value`). Change them in an experiment file; the mod needs no rebuild.
 
 ## How a run is put together
 

@@ -11,7 +11,7 @@ This spec turns the draft into interfaces. It fixes **what is pluggable, what th
 |---|---|
 | 00-overview (this) | Decisions, scope, principles, extension-point catalogue, compatibility rules, layout, milestones, open questions |
 | [01-data-contract](01-data-contract.md) | TensorDict keys, specs, step record, sampled windows, key validation |
-| [02-environment](02-environment.md) | `HKEnv` and its parts: capture, background input, signals, reward, reset, action codecs, clock, scenario |
+| [02-environment](02-environment.md) | `HKEnv` and its parts: frames and observations from the mod, background input, signals, reward, reset, action codecs, clock, scenario |
 | [03-data](03-data.md) | Buffers, data sources, episode files, datasets, demonstrations |
 | [04-agent](04-agent.md) | Models, heads, distributions, recurrent state, selectors, actors, weight sync |
 | [05-learning](05-learning.md) | Steps, stages, programs, learner context, algorithms, presets, tricks |
@@ -32,7 +32,7 @@ This spec turns the draft into interfaces. It fixes **what is pluggable, what th
 | Action spaces | Discrete codecs implemented first | Hybrid (discrete + continuous) must slot in with **no changes** to the data, agent, learner or env contracts (§4) |
 | Collect/learn concurrency | Synchronous drivers implemented first | Async driver must slot in with no changes to collector, learner, buffer or schedule contracts (§4) |
 | Input | Background-safe backends: virtual XInput gamepad, helper mod; foreground `SendInput` only as an explicit opt-in fallback | Which backend works is an M0 measurement |
-| Machine | Game, capture, inference and training share one PC and GPU, which the user keeps using | Separate learner machine is not designed for |
+| Machine | Game, inference and training share one PC and GPU, which the user keeps using | Separate learner machine is not designed for |
 | Capabilities the contracts reserve room for | Recurrent / sequence policies; model-based learning (world models, imagination); auxiliary / self-supervised losses | — |
 | Non-goal | Vectorised / multi-instance environments | Batch dimensions are kept (B = 1 at collection), so it is not precluded |
 | Helper mod | One own mod (`mods/HKRLBridge/`), feature flags for input + background running, signals, reset automation, time control (08) | Every role has a vanilla alternative in the same slot |
@@ -61,17 +61,16 @@ Every row is a slot: an interface, a config group or path, and the implementatio
 
 | Layer | Slot (config path) | Interface | v1 implementations | Later, no contract change |
 |---|---|---|---|---|
-| Env | `env.frames` | `HKFrames` → `FrameSource` | frames shared by the helper mod (default), WGC window capture, recorded-episode replay | DXGI, mss |
 | Env | `env.feeds.<name>` | `Feed` | mod snapshot, clock, sent input | audio, any new raw channel |
-| Env | `env.hooks.<name>` | `EnvHook` | native-resolution video | debug overlays, live dashboards |
+| Env | `env.hooks.<name>` | `EnvHook` | none yet | debug overlays, live dashboards |
 | Env | `env.input` | `InputSink` | `XInputPadSink`, `ModSocketSink`, `NullSink`, `ForegroundKeyboardSink` (opt-in) | others |
-| Env | `env.signals.<name>` | `SignalSource` | mod: `ModSignal`, `ModEvents`; pixel: HUD, scene state; clock; derived deltas | learned hit detector, audio, any new source |
+| Env | `env.signals.<name>` | `SignalSource` | mod: `ModSignal`, `ModEvents`; clock; derived deltas | pixel sources (e.g. a learned hit detector), audio, any new source |
 | Env | `env.reward.terms.<name>` | `RewardTerm` | damage dealt / taken, win / death, time | any; same function used at sample time |
 | Env | `env.reset` | `ResetProcedure` | `ModReset`, `PixelResetMachine` | other scenarios |
 | Env | `env.codec` | `ActionCodec` | `FactoredButtons`, `MacroDiscrete` | `Parameterized`, `BinnedParameterized`, analog-stick codecs |
 | Env | `env.clock` | `StepClock` | `RealtimeClock`; `ModClock` (`step_locked`, `accelerated`) | event-driven, variable-rate |
 | Env | `env.mod` | `ModConnection` (08) | `HKRLBridge` over loopback socket | — |
-| Env | `env.obs` | `ObsPipeline` | crop / mask / resize / gray | learned or object-centric preprocessing |
+| Env | `env.obs` | `ObsPipeline` (02 §5) | `ModObs`: crop / resize / gray / pad by the mod, masks | learned or object-centric preprocessing |
 | Env | `env.termination` | `TerminationRule[]` | win, death, timeout, invalid screen | any |
 | Data | `buffer.storage` / `.writer` / `.sampler` | torchrl-backed via our `Buffer` | ring + uniform/prioritized/slice; append + without-replacement; immutable dataset | mixtures, ensembles, shared-memory proxies |
 | Data | `run.sinks.<name>` | `StepSink` | buffer writer, episode file writer, metrics | network or process-queue sink |
@@ -138,7 +137,7 @@ None at the framework level. Remaining unknowns are empirical and belong to M0 (
 
 Open, to re-discuss once the M3 implementation is finished:
 
-- **Observations from the mod instead of screen capture** (raised 2026-11-18; **decided 2026-11-18**, [results](../results/2026-11-18-frame-source.md)). `env=hk` now takes frames from the helper mod (`env.frames: {_target_: ModFrames}`, protocol 0.3.0 `frame_share`). At the end of each frame the mod copies the finished image, HUD included, shrinks it on the GPU to the observation size and reads it back at once (`readback: sync`). It writes it into shared memory tagged with its game frame. Measured from Python at four observation sizes against WGC and two other mod variants, it was the only option fast at every size (125 vs 53 decisions/s at 160×90, 79 vs 52 at full size) with realtime frames 1–4 ms old (WGC 12–24 ms). WGC stays available (`env/frames=wgc`). Still open: redo the M0 pixel-signal checks against mod frames before any pixel signal is used; structured game state from the mod is a separate question (privileged, 01 §2).
+- **Observations from the mod instead of screen capture** (raised 2026-11-18; **decided 2026-11-18**, [results](../results/2026-11-18-frame-source.md); screen capture removed and the mod prepares observations since 2026-11-19, [results](../results/2026-11-19-mod-frame-prep.md)). `env=hk` takes frames from the helper mod only: at the end of each frame the mod copies the finished image, HUD included, prepares it on the GPU as `env.obs` asks (crop, resize, gray or RGB, pad) and writes it into shared memory tagged with its game frame. Measured from Python against screen capture, it was the only option fast at every size (125 vs 53 decisions/s at 160×90). Structured game state from the mod is a separate question (privileged, 01 §2).
 
 - **More actions or input combinations in the HK action set** (raised 2026-11-18, from the first recorded demonstrations). The M2 set has 18 macros. In 3 recorded Hornet fights (1,277 steps), after cleaning inputs that change nothing the macros express (`MacroDiscrete.clean`), 3.5% of steps were still unrepresentable:
   - air attacks with a direction (`attack+jump+right`, `attack+jump+up`, `attack+jump+right+up`, ...);

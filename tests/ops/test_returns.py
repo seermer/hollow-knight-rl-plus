@@ -4,13 +4,11 @@ import torch
 from hollow_knight_rl_plus.ops.returns import gather_time, nstep_bootstrap
 
 
-def reference(reward, term, trunc, valid, valid_action, observed, is_init, n, gamma, stale=None):
+def reference(reward, term, trunc, valid, valid_action, observed, is_init, n, gamma):
     """Literal per-position reading of the 01 §4.2 table, for one row."""
     T = len(reward)
     out = []
     for t in range(T):
-        stale = stale or [False] * T
-        valid = [v and not s for v, s in zip(valid, stale, strict=True)]
         if not (valid[t] and valid_action[t] and observed[t]):
             out.append((0.0, 0.0, 0, False))
             continue
@@ -117,7 +115,6 @@ def test_matches_reference_on_random_windows(seed):
         "valid_action": ~bern(0.1),
         "observed": ~bern(0.05),
         "is_init": bern(0.1),
-        "stale": bern(0.05),
     }
     reward = torch.randn(B, T, generator=g, dtype=torch.float64)
     gamma = 0.5 + 0.5 * torch.rand(B, T, generator=g, dtype=torch.float64)
@@ -128,7 +125,6 @@ def test_matches_reference_on_random_windows(seed):
             *(cols[k][i].tolist() for k in ("terminated", "truncated", "valid", "valid_action", "observed", "is_init")),
             n=n,
             gamma=gamma[i].tolist(),
-            stale=cols["stale"][i].tolist(),
         )
         for t, (r, d, o, m) in enumerate(ref):
             assert (b.reward[i, t].item(), b.discount[i, t].item(), b.offset[i, t].item(), b.mask[i, t].item()) == (

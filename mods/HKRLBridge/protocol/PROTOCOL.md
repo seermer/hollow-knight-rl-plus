@@ -1,4 +1,4 @@
-# HKRLBridge protocol 0.3.0
+# HKRLBridge protocol 0.4.0
 
 Wire protocol between the helper mod (C#, `mods/HKRLBridge/src`) and the Python client
 (`hollow_knight_rl_plus.envs.hk.mod.ModConnection`). Spec context: 08-helper-mod §3.
@@ -34,32 +34,36 @@ A failed request is answered with `{"type": "error", "reason": ...}`.
 | `query` | `query {scene, focused, run_in_background, time_scale, capture_dt, target_fps, vsync, hero, game_state}` | Always available. |
 
 Options: `mute` (bool), `heartbeat_timeout_s` (5), `recovery_grace_s` (30), `max_block_s` (2), `realtime_fps` (60),
-`frame_marker` (false; the hello reply then carries `frame_marker {cell, bits}`), `frame_share` (null; 0.3.0, below;
-the hello reply then carries `frame_share {...}`).
+`frame_share` (null; below; the hello reply then carries `frame_share {...}`).
 
-**Frame marker.** With `frame_marker` on (and any role on), every rendered frame carries `Time.frameCount mod 2^bits`
-in its bottom-right corner, drawn over the game's GUI: on the bottom row, right-aligned, cells of `cell` x `cell`
-pixels, left to right a white guard cell, a black guard cell, then the bits, most significant first (white = 1).
-Defaults: `cell` 4, `bits` 16, so 72 x 4 pixels. A captured frame is matched to its exact game frame, and so to
-the signal snapshot and events of that frame; the client blanks the marker before using the image.
+**Frame share** (0.4.0). The observations. Option `frame_share {color, crop, size, pad, pad_value}`, every field
+optional, set per connection (no rebuild or reinstall to change them):
 
-**Frame share** (0.3.0). Observations from the mod instead of screen capture. Option
-`frame_share {size: [height, width] | null, readback: "sync" | "async", flip_y: false}`. At the end of each frame (in
-step-locked mode only a step's last frame) the mod copies the finished image, GUI included, on the GPU, shrinks it to
-`size` by repeated halving (a box filter, like an area resize; `null` keeps the screen's size), reads it back and
-writes it into a named shared-memory ring, then sets a named auto-reset event. `sync` reads back at once (stalls the
-GPU queue for the small copy); `async` requests the readback and polls it every frame and while the step-locked gate
-holds the game. `flip_y` turns the image upside down (for a graphics API whose screen grab is bottom-up; on
-D3D11, the game's default, it is top-down).
+| Field | Default | Meaning |
+|---|---|---|
+| `color` | `"rgb"` | `"gray"` (1 channel) or `"rgb"` (3 channels) |
+| `crop` | null | `[x, y, w, h]` in screen pixels, from the top-left corner; must lie inside the screen |
+| `size` | null | `[height, width]` to resize to; null keeps the crop's (or the screen's) size |
+| `pad` | null | `[height, width]` to pad to, at least the image's size; the image is centred |
+| `pad_value` | 0 | the padding's byte value |
 
-The hello reply carries `frame_share {name, event, width, height, channels, slots, slot_bytes, bytes, readback}`;
-`name` is `Local\hkrl_frames_<port>`. Ring layout, little endian: a 64-byte header {u32 magic `0x52464B48` ("HKFR"),
-u32 version 1, u32 width, u32 height, u32 channels (4, RGBA), u32 slots, u64 slot_bytes, i64 latest_seq at offset
-32}, then `slots` slots of {i64 seq (-1 while being written), i64 frame (`Time.frameCount`), f64 qpc at the end of
-the frame, f64 qpc when written, width x height x 4 bytes RGBA, rows top to bottom}. Sequence `s` goes in slot
-`s mod slots`; the writer sets the slot's seq to -1, writes, sets it to `s`, then latest_seq. A reader copies the
-slot named by latest_seq and accepts it only if the slot's seq equals `s` before and after the copy. Frames carry
-their game frame, so no frame marker is needed.
+At the end of each frame (in step-locked mode only a step's last frame) the mod copies the finished image, GUI
+included, and prepares it on the GPU in a fixed order: crop, resize, gray (measured: docs/results/2026-11-19-mod-frame-prep.md). A resize halves each side while it is at least twice its
+target (an exact average of each pixel pair when the side is even), then makes one bilinear copy to the target. Gray uses the game's own shader
+`Hidden/ColorCorrectionCurvesSimple` at saturation 0 (Unity's luminance, 0.22 R + 0.707 G + 0.071 B). The image is
+read back at once and written into a named shared-memory ring inside its padding, then a named auto-reset event is
+set. An unknown field, a crop outside the screen, a pad smaller than the image, or GPU work the mod cannot set up
+(e.g. the gray shader missing) fails the hello. The work is set up at the hello for the screen of that moment: if the
+screen size changes later, the mod stops sharing frames (the client times out and reconnects).
+
+The hello reply carries `frame_share {name, event, width, height, channels, slots, slot_bytes, bytes, screen}`
+(`width`/`height` after padding; `screen` is `[height, width]`); `name` is `Local\hkrl_frames_<port>`. Ring layout,
+little endian: a 64-byte header {u32 magic `0x52464B48` ("HKFR"), u32 version 2, u32 width, u32 height, u32 channels
+(1 gray, 3 RGB), u32 slots, u64 slot_bytes, i64 latest_seq at offset 32}, then `slots` slots of {i64 seq (-1 while
+being written), i64 frame (`Time.frameCount`), f64 qpc at the end of the frame, f64 qpc when written, width x height
+x channels bytes, rows top to bottom}. Sequence `s` goes in slot `s mod slots`; the writer sets the slot's seq to -1,
+writes, sets it to `s`, then latest_seq. A reader copies the slot named by latest_seq and accepts it only if the
+slot's seq equals `s` before and after the copy. Every frame carries its game frame.
 
 Roles: `background`, `input`, `signals`, `time`, `reset`. With none enabled the mod is inert. Save isolation is
 not a role: it is on from launch (the game reads its save directory before any client connects).

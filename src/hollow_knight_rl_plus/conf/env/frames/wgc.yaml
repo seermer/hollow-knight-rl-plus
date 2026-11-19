@@ -1,3 +1,0 @@
-# Screen capture of the game window (Windows.Graphics.Capture), with the mod's frame marker. env/frames=wgc
-_target_: WgcFrames
-marker: true

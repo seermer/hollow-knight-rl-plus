@@ -1,25 +1,26 @@
 """``HKEnv``: Hollow Knight boss fights as an ``EnvAdapter`` (spec 02).
 
-The helper mod provides input (``ModSocketSink``), signals, events, resets, time and, by default, the frames
-(``ModFrameSource``; ``WgcFrameSource`` captures the window instead). Swappable through config: the frame source,
-the clock, the action codec, the observation pipeline, reward terms and termination rules.
+The helper mod provides input (``ModSocketSink``), signals, events, resets, time and the frames (``ModFrameSource``:
+each frame prepared on the GPU as ``ModObs`` asks, with the game frame it shows). Swappable through config: the
+clock, the action codec, the observation, reward terms and termination rules.
 
 Clock modes (08 §4.4):
 
 - ``step_locked`` (training default): each step submits the timeline, then advances the game exactly
-  ``frames_per_step`` frames while it is otherwise held in its frame gate. The observation is the last frame the
-  step rendered, and the signals are the snapshot of that exact frame. Learning can run between any two steps.
+  ``frames_per_step`` frames while it is otherwise held in its frame gate. The observation is the step's last
+  frame, and the signals are the snapshot of that exact frame. Learning can run between any two steps.
 - ``realtime`` (evaluation default): the game runs at 1x; the env sends the timeline right after the
   observation, then takes the first frame that arrives at or after the end of the tick and at least ``settle_s``
-  after the game consumed the input (02 §2.1). Learning is allowed here too, but the game keeps running during an
-  update; for long updates use the ``AsyncDriver``.
+  after the game consumed the input (02 §2.1), with the snapshot of the frame it shows. Learning is allowed here
+  too, but the game keeps running during an update; for long updates use the ``AsyncDriver``.
 
 ``input_mode="human"`` is for demonstrations (03 §6): the mod injects nothing (its input role stays off), the player
 plays at the realtime clock, and ``step()`` ignores its action and only waits out the tick. Every record holds
 ``input/<name>``: what the game read as pressed during the tick before it, whoever pressed it.
 
-Faults (lost connection, no frame, an input that was not consumed) end the episode as truncated with an
-invalid final record (01 §4.4) through ``health()``; the next ``reset()`` recovers, relaunching the game if needed.
+Faults (lost connection, no frame within ``frame_timeout_s``, an input that was not consumed) end the episode as
+truncated with an invalid final record (01 §4.4) through ``health()``; the next ``reset()`` recovers, relaunching the
+game if needed. The game may stay minimised all run: the mod keeps rendering and sharing frames.
 """
 
 from __future__ import annotations
@@ -40,10 +41,10 @@ from ...core.reward import RewardFn, RewardTerm, Termination, TerminationRule, f
 from ...core.specs import Binary, Composite, Meta, Unbounded
 from ..base.codecs import ActionCodec
 from ..base.inputs import LOGICAL_INPUTS, InputTimeline
-from ..base.obs import PixelObs
 from . import parts
-from .frames import HKFrames, ModFrames
 from .mod import ModConnection, ModError
+from .mod_frames import FrameTimeout, ModFrameSource
+from .obs import ModObs
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ class HKEnv:
     def __init__(
         self,
         codec: ActionCodec,
-        obs: PixelObs,
+        obs: ModObs,
         reward: Mapping[str, RewardTerm | None],
         termination: Mapping[str, TerminationRule | None],
         scenario: Mapping[str, Any],
@@ -72,7 +73,6 @@ class HKEnv:
         fps: int = 60,
         frames_per_step: int = 4,
         settle_s: float = 0.005,
-        stale_policy: Literal["invalidate", "repeat"] = "invalidate",
         frame_timeout_s: float = 1.0,
         ack_timeout_s: float = 2.0,
         reset_attempts: int = 3,
@@ -81,7 +81,6 @@ class HKEnv:
         port: int = 47100,
         window: tuple[int, int] = (1280, 720),
         mod_options: Mapping[str, Any] | None = None,
-        frames: HKFrames | None = None,
         input_mode: Literal["agent", "human"] = "agent",
     ) -> None:
         if input_mode not in ("agent", "human"):
@@ -95,6 +94,7 @@ class HKEnv:
         if not codec.required_capabilities.axes <= parts.ModSocketSink.capabilities.axes:
             raise ValueError("the codec needs analog axes the input sink does not offer")
         self.codec, self.obs = codec, obs
+        obs.bind((int(window[1]), int(window[0])))  # the game's screen is the window's client area
         self._codec_reads = tuple(as_key(k) for k in getattr(codec, "requires_signals", ()))
         self.reward = RewardFn(reward)
         self.termination = {n: r for n, r in termination.items() if r is not None}
@@ -105,26 +105,19 @@ class HKEnv:
         self.clock, self.fps, self.frames_per_step = clock, int(fps), int(frames_per_step)
         self.clocks = {"train": clock, "eval": eval_clock or clock}
         self.tick_s = self.frames_per_step / self.fps
-        if stale_policy not in ("invalidate", "repeat"):
-            raise ValueError(f"unknown stale_policy {stale_policy!r}")
-        self.settle_s, self.stale_policy = float(settle_s), stale_policy
+        self.settle_s = float(settle_s)
         self.frame_timeout_s, self.ack_timeout_s = float(frame_timeout_s), float(ack_timeout_s)
         self.reset_attempts = int(reset_attempts)
         self.launch, self.game_dir, self.port, self.window_size = launch, game_dir, int(port), tuple(window)
-        # frames: where observations come from (envs/hk/frames.py): ModFrames (the mod shares each finished
-        # frame, the default) or WgcFrames (screen capture). Measured: docs/results/2026-11-18-frame-source.md
-        self.frames = frames if frames is not None else ModFrames()
         self.mod_options = {
             "mute": True,
             "realtime_fps": self.fps,
             "max_block_s": 2.0,
-            "frame_marker": bool(self.frames.marker),
-            **self.frames.mod_options(obs),
+            "frame_share": obs.frame_share,
             **(mod_options or {}),
         }
         self._hello: dict = {}
         self._opened = False
-        self.marker: Any = None
 
         self.action_spec = codec.action_spec
         self._obs_keys = [k for k, _ in obs.spec.leaves()]
@@ -140,7 +133,7 @@ class HKEnv:
         self.mod: ModConnection | None = None
         self.feed: parts.ModFeed | None = None
         self.sink: parts.ModSocketSink | None = None
-        self.capture: Any = None
+        self.frames: ModFrameSource | None = None
         self.launcher: Any = None
         self.hwnd: int | None = None
         self._prev: TensorDict | None = None
@@ -156,13 +149,9 @@ class HKEnv:
             "resets": 0,
             "reset_failures": 0,
             "faults": 0,
-            "stale": 0,
             "relaunches": 0,
             "focus_checks": 0,
             "focus_taken": 0,
-            "marker_misses": 0,  # frames without a readable marker while stepping an episode
-            "sync_frames": 0,
-            "sync_marker_misses": 0,  # the same while catching capture up at a reset (harmless: frames skipped)
         }
         # decisions and seconds per clock. step_locked: time inside step() (what the game can do); realtime: time
         # between consecutive step() returns, agent included (the cadence the agent actually got)
@@ -187,7 +176,6 @@ class HKEnv:
             .set(("time", "frame"), Unbounded((), torch.int64, meta=TIME))
             .set(("time", "input_exec"), Unbounded((), torch.float64, meta=SECONDS))
             .set(("time", "input_frame"), Unbounded((), torch.int64, meta=TIME))
-            .set(K.TIME_STALE, Binary(meta=TIME))
         )
         pressed = Meta(provenance="mod", privileged=True)
         for name in LOGICAL_INPUTS:  # what the game read as pressed during the tick before the record
@@ -245,27 +233,21 @@ class HKEnv:
         hello = self.mod.open(roles, self.mod_options, timeout=120.0)
         self._hello = dict(hello)
         log.info("helper mod %s, game %s", hello.get("mod_version"), hello.get("game_version"))
-        if hello.get("frame_marker"):
-            from .capture import FrameMarker
-
-            self.marker = FrameMarker(int(hello["frame_marker"]["cell"]), int(hello["frame_marker"]["bits"]))
         self.hwnd = self._find_window()
         scene = self.mod.request({"type": "query"})["scene"]
         if scene in TITLE_SCENES:
             slot = int(self.scenario.get("save_slot", 1))
             self.mod.request({"type": "reset.load_save", "slot": slot, "timeout_s": 150}, timeout=160.0)
         self.mod.request({"type": "signals.subscribe", "every": 1, "enemies": True})
-        self.capture = self._open_capture(self.hwnd)
-        self._frame_index, self._last_frame = 0, None  # frame indices restart with every capture session
-        self.capture.next_after(0, timeout=5.0)  # the first frame proves capture works
+        self.frames = self._open_frames()
+        self._frame_index = 0  # frame indices restart with every connection
+        self.frames.next_after(0, timeout=5.0)  # the first frame proves the ring works
 
     # The three OS-facing pieces; tests replace them.
     def _start_game(self) -> None:
-        from .capture import ensure_dpi_aware
         from .install import Layout, find_game_dir
         from .launcher import GameLauncher, LaunchOptions
 
-        ensure_dpi_aware()
         if self.launch:
             layout = Layout(Path(self.game_dir) if self.game_dir else find_game_dir())
             opts = LaunchOptions(port=self.port, width=self.window_size[0], height=self.window_size[1])
@@ -288,19 +270,26 @@ class HKEnv:
 
     def _place_window(self, hwnd: int) -> None:
         """Training keeps the game behind the user's windows; a person recording demonstrations gets it in front."""
-        from .launcher import bring_to_front, restore_in_background
+        from .launcher import bring_to_front, to_back
 
         if self.input_mode == "human":
             bring_to_front(hwnd)
         else:
-            restore_in_background(hwnd)
+            to_back(hwnd)
 
-    def _open_capture(self, hwnd: int) -> Any:
-        return self.frames.open(hwnd, self._hello)
-
-    def _restore_window(self) -> None:
-        assert self.hwnd is not None
-        self._place_window(self.hwnd)
+    def _open_frames(self) -> ModFrameSource:
+        """The mod's frame ring. The game's screen must be ``window`` (crops are in its pixels) and the frames must
+        have the shape the observation expects (``obs.frame_shape``)."""
+        info = self._hello["frame_share"]
+        screen = [int(v) for v in info["screen"]]
+        if screen != [self.window_size[1], self.window_size[0]]:
+            raise EnvFault(f"the game's screen is {screen} [height, width], env.window is {list(self.window_size)}")
+        shared = (int(info["channels"]), int(info["height"]), int(info["width"]))
+        if shared != tuple(self.obs.frame_shape):
+            raise EnvFault(f"the mod shares {shared} frames, the observation expects {tuple(self.obs.frame_shape)}")
+        source = ModFrameSource(info)
+        source.open()
+        return source
 
     def close(self) -> None:
         self._release()
@@ -309,7 +298,7 @@ class HKEnv:
             self.launcher = None
 
     def _release(self) -> None:
-        """Drop the mod connection and the capture; the game keeps running."""
+        """Drop the mod connection and the frame ring; the game keeps running."""
         if self.mod is not None:
             try:
                 self._release_inputs()
@@ -318,15 +307,15 @@ class HKEnv:
                 pass
             self.mod.close()
             self.mod = None
-        if self.capture is not None:
-            self.capture.close()
-            self.capture = None
+        if self.frames is not None:
+            self.frames.close()
+            self.frames = None
         self.hwnd = None
 
     def _recover(self, restart: bool = False) -> None:
         """Reconnect, or relaunch the game if it is gone (or ``restart``: stuck in a state resets cannot leave)."""
         game_gone = self.launcher is not None and (self.launcher.proc is None or self.launcher.proc.poll() is not None)
-        mod_lost = self.mod is None or self.capture is None or not self.mod.health().connected
+        mod_lost = self.mod is None or self.frames is None or not self.mod.health().connected
         if not (game_gone or mod_lost or restart):
             return
         log.warning("recovering: %s", "restarting the game" if restart or game_gone else "reconnecting")
@@ -388,8 +377,6 @@ class HKEnv:
             self.clock, self._next_clock = self._next_clock, None
         self._release_inputs()
         self.mod.request({"type": "time.mode", "mode": "realtime"})  # resets need frames to run; leaves a pause
-        if self.frames.needs_visible and self.capture.minimised():
-            self._restore_window()
         sc = self.scenario
         req = {"type": "reset.boss", "scene": sc["scene"], "level": int(sc["level"])}
         req |= {k: sc[k] for k in ("hp_full", "mp", "return_gate") if k in sc}
@@ -401,9 +388,10 @@ class HKEnv:
         self.feed.discard_before(int(ready["frame"]))
         if self.clock == "step_locked":
             self.mod.request({"type": "time.mode", "mode": "step_locked", "fps": self.fps})
-            frame, snap = self._sync_capture()
+            rep = self.mod.request({"type": "time.step", "frames": 1}, timeout=self.ack_timeout_s)
+            frame, snap = self._locked_frame(int(rep["reached"]))  # the episode's first observation
         else:
-            frame = self.capture.next_after(self._frame_index, t_min=time.perf_counter(), timeout=self.frame_timeout_s)
+            frame = self.frames.next_after(self._frame_index, t_min=time.perf_counter(), timeout=self.frame_timeout_s)
             snap = self._snapshot_of(frame)
             self._tick_end = frame.t_arrival
         self.feed.take_events(upto_frame=int(snap["frame"]))  # nothing before the episode counts
@@ -457,7 +445,7 @@ class HKEnv:
             self._tick_end = now
         elif now < self._tick_end:
             time.sleep(self._tick_end - now)
-        frame = self._frame(lambda: self.capture.next_after(self._frame_index, self._tick_end, self.frame_timeout_s))
+        frame = self._frame(lambda: self.frames.next_after(self._frame_index, self._tick_end, self.frame_timeout_s))
         snap = self._snapshot_of(frame)
         events = self.feed.take_events(upto_frame=int(snap["frame"]))
         return frame, snap, events, (None, None)
@@ -491,103 +479,41 @@ class HKEnv:
         elif now < self._tick_end:
             time.sleep(self._tick_end - now)
         t_min = max(receipt.t_consumed + self.settle_s, self._tick_end)
-        frame = self._frame(lambda: self.capture.next_after(self._frame_index, t_min, self.frame_timeout_s))
+        frame = self._frame(lambda: self.frames.next_after(self._frame_index, t_min, self.frame_timeout_s))
         snap = self._snapshot_of(frame)
         events = self.feed.take_events(upto_frame=int(snap["frame"]))
         return frame, snap, events, (receipt.t_consumed, receipt.frame_index)
 
-    # ---- frame identity ---------------------------------------------------------------------------------
+    # ---- frames -----------------------------------------------------------------------------------------
 
-    def _read_marker(self, frame, near: int) -> int | None:
-        """The game frame a captured frame shows, from the mod's marker (None without one); blanks the marker."""
-        if isinstance(frame, _Stale):
-            return None
-        if getattr(frame, "game_frame", None) is not None:  # mod frames say which frame they show
-            return int(frame.game_frame)
-        if self.marker is None:
-            return None
-        value = self.marker.read(frame.pixels)
-        if value is None:
-            self.stats["marker_misses"] += 1
-            return None
-        self.marker.blank(frame.pixels)
-        return self.marker.unwrap(value, near)
-
-    def _sync_capture(self, tries: int = 10, wait_s: float = 0.25):
-        """Right after switching to step_locked, capture can lag the game by a frame for a while (M2: the newest
-        captured frame showed ``reached - 1`` in about half the resets). Step one frame at a time until a captured
-        frame shows the stepped frame; that frame is the episode's first observation."""
-        assert self.mod is not None
-        err: Exception | None = None
-        misses = self.stats["marker_misses"]
-        try:
-            for i in range(tries):
-                rep = self.mod.request({"type": "time.step", "frames": 1}, timeout=self.ack_timeout_s)
-                self.stats["sync_frames"] += 1
-                try:
-                    return self._locked_frame(int(rep["reached"]), timeout=wait_s)
-                except EnvFault as e:
-                    err = e
-            raise EnvFault(f"capture did not catch up with the stepped game in {tries} frames: {err}")
-        finally:  # frames skipped while catching up are not observations: count their misses apart
-            self.stats["sync_marker_misses"] += self.stats["marker_misses"] - misses
-            self.stats["marker_misses"] = misses
-
-    def _locked_frame(self, reached: int, timeout: float | None = None):
-        """Step-locked: the frame that shows game frame ``reached`` (the step's last), and its snapshot. Without a
-        marker (or mod frames, which carry their frame), the newest frame once no newer one arrives for
-        ``settle_s``."""
-        if self.marker is None and not self.frames.exact:
-            frame = self._frame(lambda: self.capture.settled(self._frame_index, self.settle_s, self.frame_timeout_s))
-            return frame, self.feed.at_frame(reached, self.frame_timeout_s)
-
-        from .capture import FrameTimeout
-
-        limit = self.frame_timeout_s if timeout is None else timeout
+    def _locked_frame(self, reached: int):
+        """Step-locked: the frame that shows game frame ``reached`` (the step's last), and its snapshot."""
+        assert self.frames is not None and self.feed is not None
+        frames = self.frames
 
         def find():
-            deadline = time.perf_counter() + limit
-            prev, seen = self._frame_index, []
+            deadline = time.perf_counter() + self.frame_timeout_s
+            prev = self._frame_index
             while True:
-                try:
-                    f = self.capture.next_after(prev, timeout=max(0.0, deadline - time.perf_counter()))
-                except FrameTimeout:
-                    latest = self.capture.latest()
-                    raise FrameTimeout(
-                        f"no frame showing game frame {reached} within {limit}s; frames seen "
-                        f"showed {seen[-5:]}, latest capture index {getattr(latest, 'index', None)} (waited after "
-                        f"{self._frame_index})"
-                    ) from None
-                shown = self._read_marker(f, reached)
-                seen.append(shown)
-                if shown is not None and shown > reached:  # step-locked: pixels and signals must be one frame
-                    raise EnvFault(f"captured frame shows game frame {shown}, the step reached {reached}")
-                if shown == reached:
+                f = frames.next_after(prev, timeout=max(0.0, deadline - time.perf_counter()))
+                if f.game_frame > reached:  # step-locked: pixels and signals must be one frame
+                    raise EnvFault(f"the shared frame shows game frame {f.game_frame}, the step reached {reached}")
+                if f.game_frame == reached:
                     return f
                 prev = f.index
 
-        frame = self._frame(find)  # the pixels show frame `reached` exactly: the signals must be its own too
-        return frame, self.feed.at_frame(reached, self.frame_timeout_s)
+        return self._frame(find), self.feed.at_frame(reached, self.frame_timeout_s)
 
     def _snapshot_of(self, frame):
-        """Realtime: the snapshot of the exact frame shown (by marker), else the newest one sent before arrival."""
+        """Realtime: the snapshot of the frame shown."""
         assert self.feed is not None
-        near = int(self.feed.snaps[-1]["frame"]) if self.feed.snaps else 0
-        shown = self._read_marker(frame, near)
-        if shown is not None:
-            return self.feed.at_frame(shown, self.frame_timeout_s)
-        return self.feed.before(frame.t_arrival, self.frame_timeout_s)
+        return self.feed.at_frame(frame.game_frame, self.frame_timeout_s)
 
     def _frame(self, get):
-        from .capture import FrameTimeout
-
         try:
             return get()
         except FrameTimeout as e:
-            if self.stale_policy != "repeat" or self._last_frame is None:
-                raise EnvFault(f"no new frame within frame_timeout_s: {e}") from None
-            self.stats["stale"] += 1
-            return _Stale(self._last_frame)
+            raise EnvFault(f"no new frame within frame_timeout_s: {e}") from None
 
     def _record(
         self,
@@ -598,10 +524,7 @@ class HKEnv:
         input_exec: tuple[float | None, int | None],
         pressed: set[str] | frozenset[str] = frozenset(),
     ) -> TensorDict:
-        self._last_frame = frame
-        stale = isinstance(frame, _Stale)
-        if not stale:
-            self._frame_index = frame.index
+        self._frame_index = frame.index
         obs = self.obs(frame.pixels)
         boss = self._boss.update(snap, events)
         hero = parts.hero_values(snap)
@@ -628,7 +551,6 @@ class HKEnv:
         rec.set(("time", "frame"), torch.tensor(int(snap["frame"]), dtype=torch.int64))
         rec.set(("time", "input_exec"), torch.tensor(float("nan") if t_exec is None else t_exec, dtype=torch.float64))
         rec.set(("time", "input_frame"), torch.tensor(-1 if f_exec is None else int(f_exec), dtype=torch.int64))
-        rec.set(K.TIME_STALE, torch.tensor(stale))
         for k in (K.TERMINATED, K.TRUNCATED):
             rec.set(k, torch.tensor(False))
         rec.set(K.VALID, torch.tensor(True))
@@ -711,13 +633,3 @@ class HKEnv:
         info["boss_hp_frac"] = self._boss.frac
         info["win"] = float(self._boss.killed)
         return info
-
-    _last_frame: Any = None
-
-
-class _Stale:
-    """The previous frame reused under ``stale_policy: repeat``."""
-
-    def __init__(self, frame) -> None:
-        f = frame.frame if isinstance(frame, _Stale) else frame
-        self.frame, self.pixels, self.t_arrival, self.index = f, f.pixels, f.t_arrival, f.index

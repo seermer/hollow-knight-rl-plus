@@ -84,15 +84,13 @@ def test_ring_overwrite_turns_lost_records_into_padding():
             assert batch["mask", "observed"][row].tolist() == [False, True, True]  # t=1 was overwritten
 
 
-def test_invalid_and_stale_records_are_not_anchors():
-    spec = SPEC.set("time/stale", Binary())
-    buf = ReplayBuffer(spec, capacity=20, seed=0)
+def test_invalid_records_are_not_anchors():
+    buf = ReplayBuffer(SPEC, capacity=20, seed=0)
     td = episode(1, 5)
     td["valid"][1] = False
-    td.set(("time", "stale"), torch.arange(6) == 2)
     buf.extend(td)
     anchors = set(ids(buf.sample(SampleRequest(batch_size=300, window=1)))[:, 0].tolist())
-    assert anchors == {100, 103, 104}
+    assert anchors == {100, 102, 103, 104}
 
 
 def test_retroactive_invalidation_via_update():

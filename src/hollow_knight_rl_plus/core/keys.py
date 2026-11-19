@@ -86,7 +86,6 @@ BOOTSTRAP_OFFSET: NormKey = ("bootstrap", "offset")
 BEHAVIOR_POLICY_VERSION: NormKey = ("behavior", "policy_version")
 BEHAVIOR_LOG_PROB: NormKey = ("behavior", "log_prob")
 
-TIME_STALE: NormKey = ("time", "stale")
 
 INFO_INDEX: NormKey = ("info", "index")
 INFO_PRIORITY_WEIGHT: NormKey = ("info", "priority_weight")

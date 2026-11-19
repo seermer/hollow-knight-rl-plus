@@ -218,7 +218,6 @@ class GAE(Step):
             K.MASK_OBSERVED,
             K.IS_INIT,
         )
-        self.optional = requirements(K.TIME_STALE)
         self.lookahead = 1
 
     @property
@@ -246,7 +245,6 @@ class GAE(Step):
             valid_action=batch.get(K.MASK_VALID_ACTION),
             observed=batch.get(K.MASK_OBSERVED),
             is_init=batch.get(K.IS_INIT),
-            stale=batch.get(K.TIME_STALE, None),
         )
         batch.set(self.advantage_key, out.advantage)
         batch.set(self.return_key, out.ret)

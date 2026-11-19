@@ -123,7 +123,7 @@ class GameLauncher:
 
     def send_to_back(self, timeout: float = 30.0) -> int | None:
         """Moves the game window to the bottom of the z-order without activating it, so it does not cover the
-        user's windows. Capture (WGC) still sees it; it must not be minimised."""
+        user's windows."""
         hwnd = self.window(timeout)
         if hwnd:
             _user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
@@ -168,10 +168,8 @@ def find_window(pid: int | None = None, title: str = "Hollow Knight") -> int | N
     return found[0] if found else None
 
 
-def restore_in_background(hwnd: int) -> None:
-    """Un-minimises the window without activating it, then puts it at the bottom of the z-order."""
-    if _user32.IsIconic(hwnd):
-        _user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+def to_back(hwnd: int) -> None:
+    """Puts the window at the bottom of the z-order without activating it (a minimised window stays minimised)."""
     _user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 

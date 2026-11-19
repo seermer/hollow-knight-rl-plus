@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Self
 
-PROTOCOL_VERSION = "0.3.0"
+PROTOCOL_VERSION = "0.4.0"
 MAX_MESSAGE_BYTES = 16 << 20
 MAX_UNCLAIMED = 4096  # replies kept for later claiming; older ones are dropped
 

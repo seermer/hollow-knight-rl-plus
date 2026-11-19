@@ -1,6 +1,6 @@
 """M2 live check of HKEnv on the real game: random-policy episodes in each clock mode.
 
-    uv run --extra hk python scripts/m2_hk_env_check.py [--episodes 5] [--eval-episodes 2] [overrides...]
+    uv run python scripts/m2_hk_env_check.py [--episodes 5] [--eval-episodes 2] [overrides...]
 
 Reports decisions per second, reset times, faults, episode ends, reward per term, and whether the frame taken as
 a step's observation really was the step's last one (no newer frame arrives afterwards while the game is held).
@@ -54,7 +54,7 @@ def episode(env, rng, late_checks):
         if env.clock == "step_locked" and steps % 20 == 0:  # was it the step's last frame?
             idx = env._frame_index
             time.sleep(0.05)
-            late_checks.append(env.capture.latest().index - idx)
+            late_checks.append(env.frames.latest().index - idx)
         if not env.health().ok or rec[K.TERMINATED].any() or rec[K.TRUNCATED].any():
             break
     wall = time.perf_counter() - t_steps

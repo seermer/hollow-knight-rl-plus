@@ -20,7 +20,7 @@ namespace HKRLBridge
     /// </summary>
     internal static class Bridge
     {
-        internal const string ProtocolVersion = "0.3.0";
+        internal const string ProtocolVersion = "0.4.0";
         internal static readonly string[] AvailableRoles = { "background", "input", "signals", "time", "reset" };
 
         internal static readonly Server Server = new Server();
@@ -188,9 +188,6 @@ namespace HKRLBridge
                 ["save_dir"] = SaveIsolation.Dir,
                 ["actions"] = new JArray(InputRole.KnownInputs()),
                 ["focused"] = Application.isFocused,
-                ["frame_marker"] = Opt.FrameMarker
-                    ? new JObject { ["cell"] = FrameMarker.Cell, ["bits"] = FrameMarker.Bits }
-                    : null,
                 ["frame_share"] = share,
             });
             Plugin.Log.LogInfo($"hello: roles [{string.Join(", ", Roles)}]");
@@ -258,7 +255,6 @@ namespace HKRLBridge
         internal double RecoveryGraceS = 30.0;
         internal double MaxBlockS = 2.0;
         internal int RealtimeFps = 60;
-        internal bool FrameMarker;
 
         internal static Options From(JObject o)
         {
@@ -269,7 +265,6 @@ namespace HKRLBridge
             x.RecoveryGraceS = (double?)o["recovery_grace_s"] ?? x.RecoveryGraceS;
             x.MaxBlockS = (double?)o["max_block_s"] ?? x.MaxBlockS;
             x.RealtimeFps = (int?)o["realtime_fps"] ?? x.RealtimeFps;
-            x.FrameMarker = (bool?)o["frame_marker"] ?? x.FrameMarker;
             return x;
         }
     }

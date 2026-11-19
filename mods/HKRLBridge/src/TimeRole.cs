@@ -171,10 +171,8 @@ namespace HKRLBridge
             double start = Server.Qpc();
             while (true)
             {
-                // a pending async frame readback is polled without waiting (a 2 ms wait can last a whole timer tick)
-                Bridge.HandleAll(Bridge.Server.Drain(waitMs: FrameShare.Pending ? 0 : 2));
+                Bridge.HandleAll(Bridge.Server.Drain(waitMs: 2));
                 InputRole.StartPending();   // consumed by the frame waiting here; ack now, not after the wait
-                FrameShare.Poll();          // async readbacks of the step's last frame finish while the game is held
                 if (_mode != Mode.StepLocked) return;
                 if (_budget > 0) { _budget--; return; }
                 if (_softPause != null) return;

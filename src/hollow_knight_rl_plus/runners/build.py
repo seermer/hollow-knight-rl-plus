@@ -61,7 +61,6 @@ SLOT_GROUPS: tuple[tuple[str, str], ...] = (
     ("algo.programs.*.stages.*.*", "step"),
     ("hooks.*", "hook"),
     ("env.codec", "action_codec"),
-    ("env.frames", "frames"),
     ("env.obs", "obs_pipeline"),
     ("env.reward.*", "reward_term"),
     ("env.termination.*", "termination_rule"),

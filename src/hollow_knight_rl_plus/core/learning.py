@@ -32,7 +32,7 @@ class Step:
 
     - ``requires``: keys read, each with an optional spec constraint (``None`` = presence only).
       A key also matches anything nested below it.
-    - ``optional``: keys read when present (e.g. ``mask/action``, ``time/stale``). A present optional key is
+    - ``optional``: keys read when present (e.g. ``mask/action``). A present optional key is
       validated like a requirement (constraint, margins, privilege); an absent one is skipped, and the step
       must work without it.
     - ``provides``: keys written. A key that is both required and provided is modified in place.

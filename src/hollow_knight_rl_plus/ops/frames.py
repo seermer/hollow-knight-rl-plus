@@ -14,7 +14,6 @@ def stack_frames(
     k: int,
     fill: Literal["repeat", "zeros"] = "repeat",
     observed: Tensor | None = None,
-    stale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Stack the last ``k`` frames of each position along the first feature dim.
 
@@ -24,23 +23,20 @@ def stack_frames(
     Frames from before an episode start (``is_init``) are replaced per ``fill``: the
     episode's first frame (``repeat``) or zeros. ``has_context`` is false where a needed
     past frame of the same episode is not in the window or is padding (``observed`` false,
-    ``[*lead, T]``), i.e. the stacked value depends on records the window does not contain, and
-    where any frame used in the stack is ``stale`` (``[*lead, T]``; it does not follow its action, 02 §2.1).
+    ``[*lead, T]``), i.e. the stacked value depends on records the window does not contain.
     """
     if k < 1:
         raise ValueError("k must be >= 1")
     tdim = is_init.ndim - 1
     is_init = is_init.bool()
     observed = torch.ones_like(is_init) if observed is None else observed.bool()
-    stale = torch.zeros_like(is_init) if stale is None else stale.bool()
     current = frames
     out = [frames]
     crossed = torch.zeros_like(is_init)  # an episode start lies in (t - i, t]
-    has_context = ~stale
+    has_context = torch.ones_like(is_init)
     for i in range(1, k):
         crossed = crossed | _shift_right(is_init, i - 1, False, tdim)
         has_context = has_context & (crossed | _shift_right(observed, i, False, tdim))
-        has_context = has_context & (crossed | ~_shift_right(stale, i, False, tdim))
         earlier = _shift_right(frames, i, 0, tdim)
         replacement = current if fill == "repeat" else torch.zeros_like(current)
         sel = crossed.reshape(*crossed.shape, *([1] * (frames.ndim - is_init.ndim)))

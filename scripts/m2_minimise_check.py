@@ -1,11 +1,10 @@
 """Does play continue correctly while the game window is minimised, covered, or focused?
 
-    uv run --extra hk python scripts/m2_minimise_check.py
+    uv run python scripts/m2_minimise_check.py
 
 Runs step-locked steps in phases: normal (behind other windows), minimised (without activating anything),
-restored. Per phase: steps, faults, how many steps got a new captured frame showing the exact stepped frame,
-and capture frames delivered. Then resets while minimised: with mod frames the window is not restored for a
-reset, so each reset must succeed and leave the window minimised.
+restored. Per phase: steps, faults, how many steps got a new frame showing the exact stepped frame, and frames
+shared. Then resets while minimised: each reset must succeed and leave the window minimised.
 """
 
 from __future__ import annotations
@@ -18,13 +17,12 @@ import torch
 from m2_hk_env_check import make_env
 from tensordict import TensorDict
 
-SW_SHOWMINNOACTIVE = 7  # minimise without activating another window
+SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE = 7, 4  # minimise / restore without activating anything
 
 
 def run_phase(env, n, rng):
     faults, exact, t0 = 0, 0, time.perf_counter()
-    cap0 = env.capture.latest().index
-    late0 = env.stats["marker_late"]
+    cap0 = env.frames.latest().index
     for _ in range(n):
         a = int(torch.randint(env.action_spec["index"].n, (1,), generator=rng))
         before = env._frame_index
@@ -41,8 +39,7 @@ def run_phase(env, n, rng):
         "steps": n,
         "faults": faults,
         "steps_with_new_exact_frame": exact,
-        "marker_late": env.stats["marker_late"] - late0,
-        "capture_frames": env.capture.latest().index - cap0,
+        "frames_shared": env.frames.latest().index - cap0,
         "decisions_per_s": round(n / (time.perf_counter() - t0), 1),
         "iconic": bool(ctypes.windll.user32.IsIconic(env.hwnd)),
     }
@@ -90,7 +87,7 @@ def main():
         time.sleep(0.5)
         out["minimised"] = run_phase(env, 150, rng)
         out["minimised_resets"] = run_resets(env, 3, rng)
-        env._restore_window()
+        ctypes.windll.user32.ShowWindow(env.hwnd, SW_SHOWNOACTIVATE)
         time.sleep(0.5)
         out["restored"] = run_phase(env, 150, rng)
         out["stats"] = env.stats

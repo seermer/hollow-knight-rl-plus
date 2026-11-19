@@ -36,7 +36,7 @@ class AnchorSampler:
     """Chooses anchor records: uniformly, or by priority (PER, Schaul et al. 2016).
 
     Only *eligible* records are ever anchors: ``valid``, with a real action
-    (``mask/valid_action``), and not stale (``time/stale``). With ``prioritized=False`` every
+    (``mask/valid_action``). With ``prioritized=False`` every
     eligible record has weight 1 and importance weights are 1.
     """
 
@@ -114,10 +114,9 @@ class AnchorSampler:
 def anchor_eligible(records: TensorDict) -> Tensor:
     """Which records may anchor a trained position (03 §1, 01 §4.3-4.4)."""
     ok = records.get(K.VALID).bool().clone()
-    for key, want in ((K.MASK_VALID_ACTION, True), (K.TIME_STALE, False)):
-        v = records.get(key, None)
-        if v is not None:
-            ok &= v.bool() == want
+    valid_action = records.get(K.MASK_VALID_ACTION, None)
+    if valid_action is not None:
+        ok &= valid_action.bool()
     return ok
 
 

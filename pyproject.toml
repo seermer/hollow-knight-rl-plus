@@ -18,7 +18,6 @@ dependencies = [
 [project.optional-dependencies]
 atari = ["gymnasium[atari]", "opencv-python-headless"]
 tb = ["tensorboard"]
-hk = ["windows-capture>=2.0.1", "opencv-python-headless"]  # Hollow Knight env (Windows): window capture
 
 [dependency-groups]
 dev = ["pytest", "ruff", "pyright", "import-linter", "gymnasium[atari]", "opencv-python-headless"]  # atari: tests and the M1 sanity check
@@ -28,11 +27,6 @@ hkrl = "hollow_knight_rl_plus.cli:main"
 
 [project.entry-points."hollow_knight_rl_plus.plugins"]
 builtin = "hollow_knight_rl_plus.plugins:register"
-
-[tool.uv]
-# windows-capture depends on the full opencv-python, which clashes with the headless build used everywhere else
-# (both install the same cv2 package); it needs cv2 only for saving images.
-override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]

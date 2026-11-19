@@ -11,14 +11,14 @@ HKEnv
  ├─ codec         : ActionCodec          agent action ⇄ InputTimeline
  ├─ clock         : StepClock            pacing, latency accounting
  ├─ signals       : dict[str, SignalSource]   mod / pixel / clock / input / derived (§5.1)
- ├─ obs           : ObsPipeline          native frame → policy observation
+ ├─ obs           : ObsPipeline          what the mod prepares → policy observation (§5)
  ├─ reward        : RewardFn             default online reward (recomputable)
  ├─ termination   : list[TerminationRule]
  ├─ reset         : ResetProcedure       state machine over menus / loads
  ├─ watchdog      : Watchdog             health checks, invalidation, recovery
  ├─ scenario      : Scenario             calibration and per-fight data used by the parts above
  ├─ feeds         : dict[str, Feed]      raw per-tick inputs other than the frame: mod snapshot, clock, sent input, later audio (§5.1)
- ├─ hooks         : dict[str, EnvHook]   observe reset/step; may add extra/* keys (e.g. native-resolution video, debug overlays)
+ ├─ hooks         : dict[str, EnvHook]   observe reset/step; may add extra/* keys (e.g. debug overlays)
  └─ mod           : ModConnection | None shared by mod-backed parts; built only if a part needs it (08)
 ```
 
@@ -43,11 +43,11 @@ Constructors of the env and all its parts do no I/O; `open()` acquires windows, 
 
 ```
 tick k:   frame = frame_source.next_after(prev_index, t_min=eligible_from(k), timeout)
-                                                    # first eligible frame (§2.1); stale policy if none
+                                                    # first eligible frame (§2.1); a fault if none
           raw   = {name: feed.read(tick, frame) for feeds} | {"frame": frame}
           sig   = run signal sources in dependency order on SignalInputs(raw, prev_sig)
                                                     # includes events/* from event sources
-          obs   = obs_pipeline(frame, non-privileged sig)
+          obs   = obs_pipeline(frame.pixels)                # pixels only (§5)
           rec   = {obs, signals, events, time}         # record t, before the agent acts (01 §4.1)
           r     = reward(prev_rec, rec)                # arrives with obs t; 0 on the first record
           done  = termination(rec, t)
@@ -73,13 +73,13 @@ Rules: the env never blocks on the agent's learning; reward and done flags belon
 | Scheduled send | `t_send[k] = t_capture[k] + action_latency`, recorded as `time/send` |
 | Execution start | `t_exec_start[k]`, taken from the sink's receipt (§3.2): the consumption time when the sink acknowledges consumption by the game, otherwise the dispatch time. Recorded as `time/exec_start` with `time/exec_ack ∈ {consumed, dispatched}` |
 | Execution interval | `[t_exec_start[k], t_exec_start[k+1])`; held inputs end when the next timeline starts unless the codec carries them on (§4) |
-| Eligible next observation | `eligible_from(k+1) = t_exec_start[k] + settle`. `settle ≥ 0` is config, calibrated in M0 from the dispatch → changed-frame latency; for sinks that acknowledge consumption it only needs to cover rendering and capture. `obs[k+1]` must come from a frame with a newer frame index than `obs[k]` **and** `t_capture ≥ eligible_from(k+1)` |
+| Eligible next observation | `eligible_from(k+1) = t_exec_start[k] + settle`. `settle ≥ 0` is config, calibrated in M0 from the dispatch → changed-frame latency; for sinks that acknowledge consumption it only needs to cover rendering and the mod's frame share. `obs[k+1]` must come from a frame with a newer frame index than `obs[k]` **and** `t_capture ≥ eligible_from(k+1)` |
 
 So `obs[k+1]` is always taken after the input executed at tick `k` started. With no action delay that input is `action[k]`, so the transition `(obs[k], action[k]) → obs[k+1]` has the action executing before the next observation. Ticks satisfy `tick_length ≥ action_latency + settle` (checked at build time from config).
 
 - **Receipt timeout or failure.** If no receipt reaches `dispatched` within `ack_timeout`, or the receipt reports `failed`, the env calls `input.release_all()`, notifies the watchdog, and applies `input_failure_policy`: `invalidate` (default: end the episode as truncated with an invalid final record, 01 §4.4) or `assume_sent` (use `t_send` as execution start, set `time/exec_ack = assumed`; for debugging only).
 
-- **Stale or repeated frames.** If no eligible frame arrives within `frame_timeout`, the env applies `stale_policy`: `wait` (keep waiting up to a hard limit, recording the overrun), `repeat`, or `invalidate` (end the episode as truncated with an invalid final record, 01 §4.4). A frame whose index did not advance is never treated as new, except under `repeat`, which is the one explicit exception to the eligibility rule: it reuses the last frame as `obs[k+1]` and sets `time/stale = True` on record `k+1`. It is enforced by the steps that read observations across positions: `StackFrames` (a stale frame inside a stack) and `NStepReturn` (a stale record at `t` or within the horizon) read `time/stale` as an optional input (05 §2). Its training semantics: the record is kept so the episode stays continuous (rewards and signals on it are still real when they come from the mod), but every position whose reach (01 §5) includes a stale observation gets `mask/loss = False`, so no loss learns from an observation that does not follow its action.
+- **No new frame.** If no eligible frame arrives within `frame_timeout`, the step faults: the episode ends as truncated with an invalid final record (01 §4.4) and the next reset recovers. A frame is never reused (decided 2026-11-19: the mod shares every frame it renders, so a missing frame is a fault, not a case to work around).
 - **Intentional action delay.** `action_delay_ticks = d` (default 0) is a separate operating mode, used to reproduce real-time reaction delay under `step_locked`. Observations advance every tick while actions pass through a FIFO queue of length `d`:
   - At tick `k` the agent chooses `action[k]` and it is enqueued; the input executed at tick `k` is the action dequeued, i.e. `action[k − d]`.
   - Record `k` stores what actually executed under `input/executed_action/*` and its origin `input/executed_from_t = k − d`, and the still-queued actions under `input/pending/*`.
@@ -175,7 +175,7 @@ The helper mod also keeps the game running in the background, exposes signals, a
 | Check | Pass criterion |
 |---|---|
 | Game simulates while unfocused / covered | Fight continues and frames change while another app has focus |
-| WGC captures the covered window | Frame rate and latency match the uncovered case; minimised state detected and reported |
+| Frames while covered or minimised | The game's frames reach Python at the game's rate whether the window is covered or minimised (M0 measured window capture; the mod's frame share replaced it, 08 §4.4) |
 | `XInputPadSink` reaches the game unfocused | Scripted input sequence produces the expected on-screen movement with another app focused |
 | Physical devices isolated | User typing/mouse in another app produces no in-game input; agent input produces none in other apps |
 | Latency | Submit → first changed frame distribution, per backend (sets `settle`, §2.1) |
@@ -214,30 +214,38 @@ Codecs are stateful only through this explicit state (e.g. a hold still in progr
 
 ## 5. Frames, observations, signals
 
-Implementations: `ModFrameSource` (`envs/hk/mod_frames.py`, the `env=hk` default: frames shared by the helper mod, 08 §4.4) and `WgcFrameSource` (`envs/hk/capture.py`, window capture). `HKEnv` takes them through a part, `env.frames` (`envs/hk/frames.py`, registry group `frames`): `ModFrames(size, readback, flip_y)` or `WgcFrames(marker)`, chosen with the config group `env/frames=mod|wgc` (`conf/env/frames/`; settings by override, e.g. `env.frames.readback=async`). A part states what to ask the mod for at hello, whether its frames carry their game frame (`exact`), whether frames stop while the window is minimised (`needs_visible`; a reset then restores the window first), and opens the `FrameSource`; a new source is a new part, with no change to `HKEnv`.
+Frames come from the helper mod only (decided 2026-11-19): `ModFrameSource` (`envs/hk/mod_frames.py`) reads the frames the mod shares (08 §4.4), each with the game frame it shows, so pixels and signals are always matched by frame number. The observation part `env.obs` (`ModObs`, `envs/hk/obs.py`, registry group `obs_pipeline`) says how the mod prepares each frame on the GPU and turns it into `obs/pixels: uint8 [C, H, W]`:
+
+| Setting | Meaning |
+|---|---|
+| `color` | `gray` (1 channel) or `rgb` (3) |
+| `crop` | `[x, y, w, h]` in screen pixels from the top-left corner; default the whole screen |
+| `size` | `[height, width]` to resize to; default the crop's size |
+| `pad` | `[height, width]` to pad to, the image centred, with `pad_value` |
+| `masks` | `[x0, y0, x1, y1]` fractions of the image before padding that Python fills with `fill` (e.g. HUD regions) |
+
+The mod applies them in a fixed order, crop → resize → gray → pad ([results](../results/2026-11-19-mod-frame-prep.md)); changing them needs no rebuild of the mod.
 
 ```python
-@dataclass
-class Frame:
-    pixels: np.ndarray | torch.Tensor   # native resolution, BGRA/RGB, possibly on GPU
-    t_capture: float
-    index: int                          # source frame counter, to detect stalls
+@dataclass(frozen=True)
+class ModFrame:
+    index: int            # increasing per delivered frame
+    t_capture: float      # end of the game frame (perf_counter clock)
+    t_arrival: float      # when Python had the copy
+    pixels: np.ndarray    # H x W (gray) or H x W x 3 (RGB), as the mod prepared it
+    game_frame: int       # the game frame it shows
 
-class FrameSource(Protocol):
-    def open(self) -> None: ...
-    def latest(self) -> Frame: ...       # newest frame; never blocks longer than a timeout
-    def next_after(self, index: int, t_min: float, timeout: float) -> Frame | None: ...   # first frame newer than `index` captured at or after t_min (§2.1)
-    def health(self) -> SourceHealth: ...  # fps, last frame age, window state (minimised, lost)
-    def close(self) -> None: ...
-
-class ObsPipeline(Protocol):            # list of named ObsTransforms, same named-slot rule as stages
-    spec: Composite
-    def __call__(self, frame: Frame, signals: TensorDict) -> TensorDict: ...
+class ObsPipeline(Protocol):  # env.obs
+    spec: Composite                                   # set by bind()
+    frame_share: dict                                 # the hello option telling the mod how to prepare frames
+    frame_shape: tuple[int, int, int]                 # (channels, height, width) the mod must share; set by bind()
+    def bind(self, screen: tuple[int, int]) -> None: ...   # the game's [height, width]: fixes the shapes
+    def __call__(self, pixels: np.ndarray) -> Tensor | TensorDict: ...   # one tensor, or exactly spec's leaves
 ```
 
-- `ObsPipeline` includes a `MaskRegions` transform driven by the `Scenario`, used to remove HUD regions (or any on-screen overlay) from the policy's view.
-- The `ObsPipeline` may read only non-privileged signals (e.g. to place masks); this is checked at build time.
-- Stateless by contract: an `ObsPipeline` transform may not keep running statistics. Learned or adaptive normalisation belongs in a `prepare` step, where 04 §4.3 defines how its state reaches the actor.
+- The observation reads no signals (decided 2026-11-18): pixels only.
+- The connection fails when the game's screen is not `env.window` (a crop would select another region) or the shared frames are not `frame_shape`. The part's own output (`spec`) may differ: another key name, frames stacked or reshaped in Python.
+- Stateless by contract: an `ObsPipeline` may not keep running statistics. Learned or adaptive normalisation belongs in a `prepare` step, where 04 §4.3 defines how its state reaches the actor.
 
 ### 5.1 Signals
 
@@ -266,7 +274,7 @@ class SignalSource(Protocol):
 | Provenance | Example sources | Privileged by default |
 |---|---|---|
 | `mod` | `ModSignal("boss_hp")`, `ModSignal("player_hp")`, `ModEvents` | yes |
-| `pixel` | HUD masks, soul gauge, scene state, learned hit detector | no |
+| `pixel` | soul gauge, scene state, learned hit detector (none in v1) | no |
 | `clock` | episode time, tick index, overrun flag | no |
 | `input` | buttons held, actions taken, cast count | no |
 | `derived` | deltas, running totals, boss-phase estimate | inherits from what it reads |
@@ -374,7 +382,7 @@ class StepClock(Protocol):
     def pause(self) -> None: ...; def resume(self) -> None: ...   # around resets and learning between episodes
 ```
 
-The rate, `action_latency` (fixed delay between capture and send, to keep latency constant), `settle`, `frame_timeout`, `stale_policy`, `action_delay_ticks` and overrun policy (skip, stretch, invalidate) are config values; their meaning is fixed by §2.1. A variable-rate or event-driven clock implements the same protocol.
+The rate, `action_latency` (fixed delay between the frame and the send, to keep latency constant), `settle`, `frame_timeout`, `action_delay_ticks` and overrun policy (skip, stretch, invalidate) are config values; their meaning is fixed by §2.1. A variable-rate or event-driven clock implements the same protocol.
 
 Implementations: `RealtimeClock` (wall time, game at 1×) and `ModClock` with modes `step_locked` (game paused between decisions, advanced N frames per step) and `accelerated` (time scale > 1); see 08 §4.4 for capture sync and transfer caveats. The clock reports its mode in `time/*` and episode metadata, so data from different modes can be told apart.
 

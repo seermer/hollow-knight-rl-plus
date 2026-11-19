@@ -1,9 +1,10 @@
 """A fake Hollow Knight for env tests: a loopback server speaking the helper-mod protocol with step-locked
-semantics, and a frame source fed by it.
+semantics, sharing frames through the mod's shared-memory ring (Windows only).
 
 Dynamics: a tapped ``attack`` costs the boss 100 HP (an ``enemy_hit`` event), the boss dies at 0 (an
-``enemy_died`` event); the hero loses one mask every ``hurt_every`` frames and dies at 0. Frames carry the game
-frame number in their pixels.
+``enemy_died`` event); the hero loses one mask every ``hurt_every`` frames and dies at 0. Frames have the shape the
+hello's ``frame_share`` asks for on a ``SCREEN`` sized game; the image holds the game frame number (mod 256), the
+padding ``pad_value``.
 """
 
 from __future__ import annotations
@@ -21,9 +22,7 @@ import time
 
 import numpy as np
 
-from hollow_knight_rl_plus.envs.hk.capture import CapturedFrame, FrameMarker, FrameTimeout
-
-MARKER = FrameMarker()
+SCREEN = (72, 128)  # the fake game's screen, [height, width]
 HEADER, SLOT_HEADER, MAGIC = 64, 32, 0x52464B48  # the frame ring (mods/HKRLBridge/src/FrameShare.cs)
 
 if sys.platform == "win32":
@@ -37,15 +36,15 @@ _names = itertools.count()
 
 
 class RingWriter:
-    """What the mod writes: header, slots of {seq, frame, qpc_end, qpc_written, RGBA pixels}, then the event."""
+    """What the mod writes: header, slots of {seq, frame, qpc_end, qpc_written, pixels}, then the event."""
 
-    def __init__(self, w=8, h=4, slots=3):
-        self.w, self.h, self.slots = w, h, slots
-        self.slot_bytes = SLOT_HEADER + w * h * 4
+    def __init__(self, w=8, h=4, c=1, slots=3):
+        self.w, self.h, self.c, self.slots = w, h, c, slots
+        self.slot_bytes = SLOT_HEADER + w * h * c
         self.name = f"Local\\hkrl_test_{os.getpid()}_{next(_names)}"
         self.bytes = HEADER + slots * self.slot_bytes
         self.mm = mmap.mmap(-1, self.bytes, tagname=self.name)
-        struct.pack_into("<6IQq", self.mm, 0, MAGIC, 1, w, h, 4, slots, self.slot_bytes, 0)
+        struct.pack_into("<6IQq", self.mm, 0, MAGIC, 2, w, h, c, slots, self.slot_bytes, 0)
         self.event = _k32.CreateEventW(None, 0, 0, self.name + "_evt")
         self.seq = 0
 
@@ -55,20 +54,20 @@ class RingWriter:
             "event": self.name + "_evt",
             "width": self.w,
             "height": self.h,
-            "channels": 4,
+            "channels": self.c,
             "slots": self.slots,
             "slot_bytes": self.slot_bytes,
             "bytes": self.bytes,
-            "readback": "sync",
+            "screen": list(SCREEN),
         }
         d.update(over)
         return d
 
-    def write(self, frame: int, rgba: np.ndarray, qpc: float = 1.0) -> None:
+    def write(self, frame: int, px: np.ndarray, qpc: float = 1.0) -> None:
         s = self.seq + 1
         off = HEADER + (s % self.slots) * self.slot_bytes
         struct.pack_into("<q", self.mm, off, -1)
-        self.mm[off + SLOT_HEADER : off + self.slot_bytes] = np.ascontiguousarray(rgba, np.uint8).tobytes()
+        self.mm[off + SLOT_HEADER : off + self.slot_bytes] = np.ascontiguousarray(px, np.uint8).tobytes()
         struct.pack_into("<qdd", self.mm, off + 8, frame, qpc, qpc + 0.001)
         struct.pack_into("<q", self.mm, off, s)
         struct.pack_into("<q", self.mm, 32, s)
@@ -80,66 +79,29 @@ class RingWriter:
         self.mm.close()
 
 
-def draw_marker(px: np.ndarray, frame_no: int, marker: FrameMarker = MARKER) -> None:
-    """What the mod's FrameMarker draws (mods/HKRLBridge/src/FrameMarker.cs)."""
-    c, n = marker.cell, marker.bits
-    value = frame_no & ((1 << n) - 1)
-    x0 = px.shape[1] - marker.width
-    for i in range(n + 2):
-        white = i == 0 or (i >= 2 and (value >> (n - 1 - (i - 2))) & 1)
-        px[-c:, x0 + i * c : x0 + (i + 1) * c, :3] = 255 if white else 0
+class FakeFrames:
+    """What the mod's frame_share makes of a frame: the hello options decide the shape (crop, size, pad, color)."""
 
-
-class FakeCapture:
-    def __init__(self) -> None:
-        self._cv = threading.Condition()
-        self._latest: CapturedFrame | None = None
-        self._n = 0
-        self.marker = False
+    def __init__(self, share: dict) -> None:
+        crop, size, pad = share.get("crop"), share.get("size"), share.get("pad")
+        self.image = tuple(size) if size else ((crop[3], crop[2]) if crop else SCREEN)
+        self.out = tuple(pad) if pad else self.image
+        self.c = 1 if share.get("color", "rgb") == "gray" else 3
+        self.pad_value = int(share.get("pad_value") or 0)
+        self.ring = RingWriter(self.out[1], self.out[0], self.c)
 
     def present(self, frame_no: int) -> None:
-        with self._cv:
-            self._n += 1
-            px = np.full((72, 128, 4), frame_no % 256, dtype=np.uint8)
-            if self.marker:
-                draw_marker(px, frame_no)
-            t = time.perf_counter()
-            self._latest = CapturedFrame(self._n, t, t, px)
-            self._cv.notify_all()
-
-    def next_after(self, prev_index: int, t_min: float = 0.0, timeout: float = 1.0) -> CapturedFrame:
-        with self._cv:
-            ok = self._cv.wait_for(
-                lambda: (
-                    self._latest is not None and self._latest.index > prev_index and self._latest.t_arrival >= t_min
-                ),
-                timeout,
-            )
-            if not ok:
-                raise FrameTimeout("fake: no frame")
-            assert self._latest is not None
-            return self._latest
-
-    def settled(self, prev_index: int, quiet_s: float, timeout: float = 1.0) -> CapturedFrame:
-        f = self.next_after(prev_index, timeout=timeout)
-        while True:
-            try:
-                f = self.next_after(f.index, timeout=quiet_s)
-            except FrameTimeout:
-                return f
-
-    def minimised(self) -> bool:
-        return False
-
-    def close(self) -> None:
-        pass
+        (h, w), (oh, ow) = self.image, self.out
+        px = np.full((oh, ow, self.c), self.pad_value, dtype=np.uint8)
+        y, x = (oh - h) // 2, (ow - w) // 2
+        px[y : y + h, x : x + w] = frame_no % 256
+        self.ring.write(frame_no, px, time.perf_counter())
 
 
 class FakeGame:
     def __init__(self, hurt_every: int = 10_000, boss_hp: int = 900) -> None:
         self.srv = socket.create_server(("127.0.0.1", 0))
         self.port = self.srv.getsockname()[1]
-        self.capture = FakeCapture()
         self.hurt_every, self.boss_hp0 = hurt_every, boss_hp
         self.frame = 100
         self.mode = "realtime"
@@ -150,14 +112,13 @@ class FakeGame:
         self.started_at = 0
         self.received: list[dict] = []
         self.drop_steps = False  # simulate a hung game: time.step is never answered
-        self.late_last_frame_s = 0.0  # present a step's last frame this long after the step's reply
+        self.late_last_frame_s = 0.0  # share a step's last frame this long after the step's reply
         self.die_event = False  # Godhome sends no hero_died (the fatal hit only); True: also send one
         self.scene = "GG_Hornet_1"
         self.roles: list[str] = []
         self.player = None  # frame -> set of inputs a person presses (used while the input role is off)
         self._player_prev: set[str] = set()
-        self.ring: RingWriter | None = None  # hello option frame_share (Windows only)
-        self.offer_frames = True  # False: an older mod without frame_share
+        self.frames: FakeFrames | None = None  # from the hello option frame_share
         self.conn: socket.socket | None = None
         self.lock = threading.RLock()
         self._closed = False
@@ -212,28 +173,13 @@ class FakeGame:
         if t == "ping":
             self._reply(m, {"type": "pong"})
         elif t == "hello":
-            on = bool((m.get("options") or {}).get("frame_marker"))
-            self.capture.marker = on
-            marker = {"cell": MARKER.cell, "bits": MARKER.bits} if on else None
             self.roles = list(m["roles"])
             share = (m.get("options") or {}).get("frame_share")
-            if self.ring is not None:
-                self.ring.close()
-                self.ring = None
-            if share is not None and self.offer_frames:
-                h, w = share.get("size") or (72, 128)
-                self.ring = RingWriter(w, h)
-            info = self.ring.info(readback=share.get("readback", "sync")) if self.ring is not None else None
-            self._reply(
-                m,
-                {
-                    "type": "hello",
-                    "roles": m["roles"],
-                    "game_version": "fake",
-                    "frame_marker": marker,
-                    "frame_share": info,
-                },
-            )
+            if self.frames is not None:
+                self.frames.ring.close()
+            self.frames = FakeFrames(share) if share is not None else None
+            info = self.frames.ring.info() if self.frames is not None else None
+            self._reply(m, {"type": "hello", "roles": m["roles"], "game_version": "fake", "frame_share": info})
         elif t == "query":
             self._reply(m, {"type": "query", "scene": "GG_Workshop"})
         elif t == "signals.subscribe":
@@ -267,7 +213,7 @@ class FakeGame:
                 last = i == m["frames"] - 1
                 self._frame(present=not (last and self.late_last_frame_s > 0))
             self._reply(m, {"type": "time.stepped", "reached": self.frame})
-            if self.late_last_frame_s > 0:  # capture delivers the step's last frame after the reply
+            if self.late_last_frame_s > 0:  # the step's last frame is shared after the reply
                 threading.Timer(self.late_last_frame_s, self._present, (self.frame,)).start()
         elif t in ("time.pause", "time.resume"):
             self._reply(m, {"type": t + "d"})
@@ -328,15 +274,13 @@ class FakeGame:
             self._present(self.frame)
 
     def _present(self, frame_no: int) -> None:
-        self.capture.present(frame_no)
-        if self.ring is not None:
-            px = np.full((self.ring.h, self.ring.w, 4), frame_no % 256, dtype=np.uint8)
-            self.ring.write(frame_no, px, time.perf_counter())
+        if self.frames is not None:
+            self.frames.present(frame_no)
 
     def close(self) -> None:
         self._closed = True
-        if self.ring is not None:
-            self.ring.close()
+        if self.frames is not None:
+            self.frames.ring.close()
         self.srv.close()
         if self.conn is not None:
             self.conn.close()

@@ -9,7 +9,7 @@ The repository is a `uv` project with the `uv_build` backend and a `src/` layout
 - **One distribution, one import package**: distribution `hollow-knight-rl-plus`, import package `hollow_knight_rl_plus`. `uv_build`'s defaults (`module-root = "src"`, module name from the project name) already match; no backend settings are needed.
 - **Configs ship inside the package** (`src/hollow_knight_rl_plus/conf/`), not in a top-level `configs/` folder. `uv_build` puts the whole module directory into the wheel, so YAML presets are installed with the code and are reachable as `pkg://hollow_knight_rl_plus.conf` from any working directory. Other docs refer to it as `conf/`.
 - **The helper mod is not a Python package.** `mods/HKRLBridge/` (C#) sits at the repository root, outside `src/`, and never enters the wheel. Its protocol schema lives there; the generated Python side lives in `src/hollow_knight_rl_plus/envs/hk/mod/protocol/`.
-- **The import of `hollow_knight_rl_plus` is cheap and platform-neutral.** Windows-only or heavy dependencies (capture, virtual gamepad, ALE) are imported inside the modules that need them, so `MockEnv` tests run anywhere and a missing optional dependency fails at build time with the name of the extra to install.
+- **The import of `hollow_knight_rl_plus` is cheap and platform-neutral.** Windows-only or heavy dependencies (shared memory, virtual gamepad, ALE) are imported inside the modules that need them, so `MockEnv` tests run anywhere and a missing optional dependency fails at build time with the name of the extra to install.
 
 ### 1.1 Repository layout
 
@@ -32,7 +32,7 @@ hollow-knight-rl-plus/
     data/                   Buffer facade (torchrl-backed), data sources, sinks, episode files, datasets, demos
     envs/
       base/                 env adapter implementation, feeds, SignalSource and termination protocols, generic sources
-      hk/                   HKEnv parts: capture, input sinks, mod connection, HK signal sources, reset, codecs, scenarios
+      hk/                   HKEnv parts: mod frames and observation, input sinks, mod connection, signals, reset, launcher
       sim/                  mock, replay, realtime wrapper
       atari/                ALE wrapper presets
     runners/                collector, learner, runner, schedules, drivers, evaluator
@@ -83,8 +83,6 @@ dependencies = [            # core: enough for MockEnv, Atari-free tests, offlin
 ]
 
 [project.optional-dependencies]
-hk      = ["windows-capture; sys_platform == 'win32'", "vgamepad; sys_platform == 'win32'",
-           "pynput", "msgpack"]
 atari   = ["gymnasium[atari]"]
 tb      = ["tensorboard"]
 wandb   = ["wandb"]

@@ -22,7 +22,6 @@ conf/
   run.yaml                  top-level: seeds, device, output dir, defaults list (plugins recorded, 09 §3.1)
   env/                      hk, atari, mock, replay
   scenario/                 per fight (window, HUD regions, reset machine, bindings, masks)
-  env/frames/               mod (ModFrames, mod frame share), wgc (WgcFrames, window capture): env/frames=wgc
   input/                    xinput_pad, mod_socket, foreground_keyboard, null
   mod/                      helper-mod connection and feature flags (08)
   clock/                    realtime, step_locked, accelerated

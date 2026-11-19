@@ -32,7 +32,6 @@ def nstep_bootstrap(
     valid_action: Tensor | None = None,
     observed: Tensor | None = None,
     is_init: Tensor | None = None,
-    stale: Tensor | None = None,
 ) -> Bootstrap:
     """n-step bootstrap quantities for every position of a window (01 §4.2 table).
 
@@ -42,8 +41,7 @@ def nstep_bootstrap(
     A position ``t`` is usable (``mask``) when a transition starts there (valid record with a
     real action) and either the horizon closes inside the window at an episode end or ``n``
     future records are present. It is unusable when the return would cross an invalid or
-    missing record, a new episode (``is_init``), or an invalid final record of a truncation. A ``stale``
-    observation (02 §2.1) at ``t`` or within the horizon counts like invalid data.
+    missing record, a new episode (``is_init``), or an invalid final record of a truncation.
     """
     if n < 1:
         raise ValueError("n must be >= 1")
@@ -54,8 +52,7 @@ def nstep_bootstrap(
 
     terminated, truncated = terminated.bool(), truncated.bool()
     valid, valid_action = flag(valid, True), flag(valid_action, True)
-    observed, is_init, stale = flag(observed, True), flag(is_init, False), flag(stale, False)
-    valid = valid & ~stale
+    observed, is_init = flag(observed, True), flag(is_init, False)
     gamma_t = torch.as_tensor(gamma, dtype=reward.dtype, device=device).expand(shape)
 
     ok0 = valid & valid_action & observed
@@ -121,14 +118,13 @@ def gae(
     valid_action: Tensor | None = None,
     observed: Tensor | None = None,
     is_init: Tensor | None = None,
-    stale: Tensor | None = None,
 ) -> Advantages:
     """Generalised advantage estimation (Schulman et al. 2016) over windows, with the record alignment above.
 
     Position ``t`` has an advantage when a transition starts there (valid, observed record with a real action)
     and its next record is in the window, of the same episode and valid. ``δ_t = r[t+1] + γ V(t+1) - V(t)``, with
     no bootstrap if ``terminated[t+1]``; a truncated episode bootstraps from its final record's value. The λ-sum
-    continues into ``t + 1`` only while ``t + 1`` has an advantage itself, so a cut (window end, invalid or stale
+    continues into ``t + 1`` only while ``t + 1`` has an advantage itself, so a cut (window end, invalid
     record, episode end) truncates it there, bootstrapping from ``V`` as at a rollout end.
     """
     shape, device = value.shape, value.device
@@ -141,8 +137,8 @@ def gae(
         return torch.cat([x[..., 1:], pad], dim=-1)
 
     valid, valid_action = flag(valid, True), flag(valid_action, True)
-    observed, is_init, stale = flag(observed, True), flag(is_init, False), flag(stale, False)
-    usable = valid & ~stale & observed
+    observed, is_init = flag(observed, True), flag(is_init, False)
+    usable = valid & observed
     mask = usable & valid_action & nxt(usable, False) & ~nxt(is_init, True)
     term1 = nxt(terminated.bool(), False)
     ends = term1 | nxt(truncated.bool(), False)

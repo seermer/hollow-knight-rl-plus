@@ -110,18 +110,6 @@ class ModFeed:
             except queue.Empty:
                 pass
 
-    def before(self, t: float, timeout: float) -> Message:
-        """The newest snapshot sent at or before ``t`` (perf_counter seconds)."""
-        deadline = time.perf_counter() + timeout
-        while True:
-            self._pull()
-            older = [s for s in self.snaps if s["qpc"] <= t]
-            if older:
-                return older[-1]
-            if time.perf_counter() > deadline:
-                raise ModError(f"no signal snapshot before t={t:.4f} within {timeout}s")
-            time.sleep(0.002)
-
     def pressed_between(self, after_frame: int, upto_frame: int) -> set[str]:
         """Logical inputs the game read as pressed in any frame in ``(after_frame, upto_frame]`` (protocol 0.2.0
         ``input``): what was pressed during one tick, by the player or by the mod."""
@@ -132,12 +120,12 @@ class ModFeed:
                 out.update(s.get("input") or ())
         return out
 
-    def take_events(self, upto_frame: int | None = None, upto_t: float | None = None) -> list[Message]:
+    def take_events(self, upto_frame: int) -> list[Message]:
+        """The events up to game frame ``upto_frame``; later ones stay for the next step."""
         self._pull()
         keep, out = [], []
         for e in self.events:
-            late = (upto_frame is not None and e["frame"] > upto_frame) or (upto_t is not None and e["qpc"] > upto_t)
-            (keep if late else out).append(e)
+            (keep if e["frame"] > upto_frame else out).append(e)
         self.events = keep
         return out
 

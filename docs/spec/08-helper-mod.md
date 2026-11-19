@@ -42,7 +42,7 @@ class ModConnection:                       # one per env; shared by every mod-ba
 | Transport | Local only: TCP on `127.0.0.1` (port in config) or a Windows named pipe. Never binds to a non-loopback interface |
 | Framing | Length-prefixed messages with a JSON body (protocol 0.1.0). M0 measured about 0.1 ms mod → Python for one snapshot per frame, so a binary body is not needed; changing it is a major version |
 | Versioning | `protocol_version` (semver) in the handshake; major mismatch refuses to connect |
-| Timestamps | Every message from the mod carries the game frame counter, the game's unscaled time, and a QueryPerformanceCounter timestamp, which is the clock of Python's `time.perf_counter()` and of WGC frame times, so signals, inputs and captured frames share one time base |
+| Timestamps | Every message from the mod carries the game frame counter, the game's unscaled time, and a QueryPerformanceCounter timestamp, which is the clock of Python's `time.perf_counter()`, so signals, inputs and shared frames share one time base |
 | Heartbeat | Both sides; on missed heartbeats the mod follows the recovery policy of §6 |
 
 Message families (the schema lives in `mods/HKRLBridge/protocol/PROTOCOL.md`; generating it for both languages is deferred while the protocol is small):
@@ -64,7 +64,7 @@ Message families (the schema lives in `mods/HKRLBridge/protocol/PROTOCOL.md`; ge
 
 - The mod applies timelines through the game's own input layer, so the game sees them as player input regardless of window focus. It replaces the binding evaluation of the hero's action set (InControl `PlayerAction.UpdateBindings`), so while the role is on the hero reads only the mod and physical devices are ignored, and it turns off the input library's suspend-in-background.
 - Timeline offsets are in **game time at 1×**: frames × the fixed frame delta under `step_locked`/`accelerated`, unscaled wall time under `realtime`, frozen during a soft pause. Unity's unscaled time follows the wall clock even with a fixed frame delta, so it cannot serve.
-- With the role enabled, the mod keeps the game simulating and rendering while unfocused. `WGC` capture still needs the window not minimised; the `Watchdog` reports minimisation.
+- With the role enabled, the mod keeps the game simulating and rendering while unfocused, covered or minimised.
 - `ModSocketSink.capabilities = InputCapabilities(background_safe=True, axes=True, …)`.
 
 ### 4.2 Signals
@@ -84,15 +84,14 @@ Three clock modes, all behind `StepClock`:
 | Mode | Behaviour | Use |
 |---|---|---|
 | `realtime` | Game runs at 1×; clock paces decisions on wall time | Default for evaluation; matches the unmodified game |
-| `step_locked` | Game paused between decisions; each env step = "apply input, advance N frames, pause". Capture waits for a frame at or after the reported frame counter | Removes real-time pressure: learning can run between any two steps; latency becomes exactly constant |
-| `accelerated` | Game runs faster than 1× with paced decisions | More experience per hour, if rendering and capture keep up |
+| `step_locked` | Game paused between decisions; each env step = "apply input, advance N frames, pause". The env waits for the shared frame of the reported frame counter | Removes real-time pressure: learning can run between any two steps; latency becomes exactly constant |
+| `accelerated` | Game runs faster than 1× with paced decisions | More experience per hour, if rendering and the frame share keep up |
 
 Realisation (M0): `step_locked` and `accelerated` fix the game time of every frame to `1/fps` (Unity `Time.captureDeltaTime`), so game behaviour does not depend on how long a frame took. `step_locked` adds a gate at the start of each frame that lets through only the frames a step asked for: while it waits the game neither simulates nor renders, and the last rendered frame is the step's result. `accelerated` paces frames at `fps × scale` (the game's own time scale is capped at 1 without cheats). A wait in the gate is bounded (`max_block_s`), after which the mod switches to a **soft pause**: frames keep rendering with the game's time scale held at 0 through its own `TimeManager`. The soft pause is also the park state (02 §2.2) and the recovery pause (§6).
 
 Consequences recorded for later work:
 - **Transfer.** `step_locked` and `accelerated` remove reaction-time pressure and the action delay the policy would face at 1×. Evaluation phases therefore default to `realtime`. Delay can be reproduced in `step_locked` with `action_delay_ticks` (02 §2.1) to keep the MDP close to real-time play.
-- **Capture sync.** Every captured frame is tied to its game frame by a **frame marker**: the mod draws the frame counter into a 72 x 4 pixel strip in the bottom-right corner (PROTOCOL.md), and the env reads it and blanks it before the observation pipeline. In `step_locked` mode the env waits for the frame that shows the step's last frame; in `realtime` it takes the signal snapshot of the frame shown. M2 replaced a timing heuristic (the newest frame once none arrived for a few milliseconds), which picked an earlier frame of the step in 53 of 150 checks: the step's last frame reaches WGC up to about 20 ms after the mod reports it.
-- **Frame share** (0.3.0, the `env=hk` default since 2026-11-18, [results](../results/2026-11-18-frame-source.md)). Instead of screen capture, the mod copies the finished frame at the end of the frame, shrinks it on the GPU to the observation size, reads it back and writes it into a shared-memory ring with its frame number (PROTOCOL.md). In `step_locked` mode only a step's last frame is shared. Frames carry their game frame, so no marker is drawn; they do not depend on the window being visible, so the game may stay minimised for a whole run, resets included (checked live 2026-11-18).
+- **Frame share** (the observations; protocol 0.4.0, 2026-11-19, [results](../results/2026-11-19-mod-frame-prep.md); first measured against screen capture on 2026-11-18, [results](../results/2026-11-18-frame-source.md)). At the end of a frame the mod copies the finished image, prepares it on the GPU as the hello's `frame_share` asks (crop, resize, gray, then pad; 02 §5), reads it back and writes it into a shared-memory ring with its frame number (PROTOCOL.md). In `step_locked` mode only a step's last frame is shared, and the env waits for the frame showing the step's last game frame; in `realtime` it takes the signal snapshot of the frame shown. Frames do not depend on the window being visible, so the game may stay minimised for a whole run, resets included (checked live 2026-11-18). Screen capture and its frame marker were removed on 2026-11-19.
 - **Learning in `realtime`.** Allowed with any trigger. The game keeps running while the learner updates, so the agent misses the frames of a long update; for long updates use the `AsyncDriver`, which learns alongside play.
 - **Schedules.** With `step_locked`, the `sync_ratio` schedule template no longer has a tick budget to overrun, so `SyncDriver` can learn every k steps at any replay ratio. Nothing in 06-orchestration changes; only the driver's overrun warnings stop applying.
 - **Physics.** Time scale and frame stepping must not change game behaviour. M0 replayed a scripted input sequence in each mode: the hero's trajectories agree within the run-to-run spread of realtime itself.
@@ -119,8 +118,8 @@ Signals from the mod are information the pixels do not contain. The data contrac
 | Mod loads on the installed game version | Mod loads, handshake succeeds |
 | Input reaches the game unfocused | Scripted timeline produces the expected movement with another app focused |
 | Background running | Game keeps simulating and rendering while unfocused and covered |
-| Signal alignment | Signal frame counters line up with captured frames (latency measured) |
+| Signal alignment | Signal frame counters line up with the shared frames (latency measured) |
 | Reset | 100 consecutive resets without manual intervention |
-| Time control | Step-locked and accelerated runs reproduce a scripted sequence's outcome; paused game still yields capturable frames |
+| Time control | Step-locked and accelerated runs reproduce a scripted sequence's outcome; paused game still yields frames |
 
 Results: [M0 feasibility note](../results/2026-11-17-m0-feasibility.md); rerun with `scripts/m0_hk_feasibility.py` after game or mod updates.

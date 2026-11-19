@@ -40,7 +40,7 @@ The `forward` stage is new compared with the draft: it makes "run the online net
 class Step:                             # base class in core/learning.py
     name: str                           # set by the pipeline from the stage entry's name
     requires: Mapping[Key, Spec | None] # keys read, each with an optional spec constraint; a key covers its subtree
-    optional: Mapping[Key, Spec | None] # keys read when present (mask/action, time/stale); validated only if present
+    optional: Mapping[Key, Spec | None] # keys read when present; validated only if present
     provides: tuple[Key, ...]           # keys written; required and provided = modified in place
     context: int = 0                    # default past records read before a position (01 §5); burn-in counts here
     lookahead: int = 0                  # default future records read after a position
@@ -57,7 +57,7 @@ class Step:                             # base class in core/learning.py
 
 - `describe` returns the specs of everything in `provides`, given the specs available before the step. It is called once while the program is built, and it may record what it derives there: `CategoricalTarget` reads the C51 support from the head's output spec, so the support is configured once, on the head.
 - `reach_of` may derive a margin from specs instead of from config. `NStepReturn` declares `bootstrap/offset` as `Bounded(0, n)`, and `CategoricalTarget` reads observations up to that bound ahead. So `n` is set once, on `NStepReturn`.
-- `optional` inputs exist only in some envs or runs. A present optional key is validated exactly like a requirement (constraint, window margins, privilege, ordering); an absent one is skipped, and the step must work without it. `StackFrames` and `NStepReturn` read `time/stale` this way. Masks are not optional inputs: a part that uses `mask/action` says so in its name and requires it (`CategoricalTarget` with `next_action: {_target_: MaskedArgmax}` reads it at the bootstrap record; the default `Argmax` ignores it, as in Rainbow).
+- `optional` inputs exist only in some envs or runs. A present optional key is validated exactly like a requirement (constraint, window margins, privilege, ordering); an absent one is skipped, and the step must work without it. Masks are not optional inputs: a part that uses `mask/action` says so in its name and requires it (`CategoricalTarget` with `next_action: {_target_: MaskedArgmax}` reads it at the bootstrap record; the default `Argmax` ignores it, as in Rainbow).
 - `bind(model)` lets a step whose keys depend on the model set them before stages are ordered. `Forward` takes its `requires` and `provides` from the modules' `in_keys` and `out_keys`.
 - `ModelInfo` is what the builder passes to these hooks: `io(names)` (the external inputs and the outputs of a module sequence) and `describe(names, available)`. The latter is a dry run at batch size 1 that also materialises lazy layers, which is why optimizers and target copies are created only after every program is built.
 

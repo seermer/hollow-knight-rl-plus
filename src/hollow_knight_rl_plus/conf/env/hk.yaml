@@ -1,15 +1,13 @@
 # Hollow Knight through the helper mod (02, 08). Choose the fight with scenario=<name> (conf/scenario/).
 defaults:
   - /scenario@scenario: hornet_1
-  - frames: mod             # where observations come from: mod | wgc (env/frames=wgc)
 
 _target_: hk
 clock: step_locked          # training clock: step_locked | realtime
 eval_clock: realtime        # evaluation phases: realtime matches the unmodified game (08 §4.4); null = same
 fps: 60
 frames_per_step: 4          # 15 decisions per game second
-settle_s: 0.005             # step_locked: quiet time that marks the step's last frame; realtime: after consumption
-stale_policy: invalidate    # invalidate | repeat
+settle_s: 0.005             # realtime: the first frame at least this long after the input was consumed
 frame_timeout_s: 1.0
 ack_timeout_s: 2.0
 reset_attempts: 3
@@ -40,12 +38,14 @@ codec:
     - left+cast!
     - right+cast!
 
-obs:
-  _target_: PixelObs
-  size: [90, 160]
-  grayscale: true
-  crop: null
-  masks: []
+obs:                        # prepared by the mod on the GPU: crop, resize, gray, then pad (ModObs, 02 §5)
+  _target_: ModObs
+  color: gray               # gray | rgb
+  crop: null                # [x, y, w, h] in screen pixels from the top-left corner; null = the whole screen
+  size: [90, 160]           # [height, width] to resize to; null = the crop's size
+  pad: null                 # [height, width] to pad to, the image centred
+  pad_value: 0
+  masks: []                 # [x0, y0, x1, y1] fractions of the image (before padding) Python fills with `fill`
 
 reward:                     # name: term; weights scale each term (02 §5.2)
   dealt: {_target_: SignalDelta, key: signals/boss/hp_frac, weight: -10.0}   # 10 for the whole boss bar

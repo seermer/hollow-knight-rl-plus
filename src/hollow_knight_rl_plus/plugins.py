@@ -34,8 +34,8 @@ def register(ctx: PluginContext) -> None:
     from .data.sources import BufferSource, RolloutSource
     from .envs.atari import atari
     from .envs.base.codecs import BinnedParameterized, MacroDiscrete, Parameterized
-    from .envs.base.obs import PixelObs
     from .envs.hk.env import HKEnv
+    from .envs.hk.obs import ModObs
     from .envs.sim.mock import mock, mock_hybrid
     from .nn.encoders import ConvEncoder
     from .nn.heads import BetaHead, CategoricalQHead, PolicyHead, ValueHead
@@ -49,11 +49,7 @@ def register(ctx: PluginContext) -> None:
     ctx.component(HKEnv, group="env", name="hk")
     for obj in (MacroDiscrete, Parameterized, BinnedParameterized):
         ctx.component(obj, group="action_codec")
-    ctx.component(PixelObs, group="obs_pipeline")
-    from .envs.hk.frames import ModFrames, WgcFrames
-
-    for obj in (ModFrames, WgcFrames):
-        ctx.component(obj, group="frames")
+    ctx.component(ModObs, group="obs_pipeline")
     for obj in (reward.SignalDelta, reward.EventBonus, reward.StepPenalty):
         ctx.component(obj, group="reward_term")
     for obj in (reward.OnEvent, reward.StepLimit):

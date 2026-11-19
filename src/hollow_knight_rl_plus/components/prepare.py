@@ -32,7 +32,6 @@ class StackFrames(Step):
         self.k, self.key = k, as_key(key)
         self.fill: Literal["repeat", "zeros"] = fill
         self.requires = requirements(self.key, K.IS_INIT, K.MASK_OBSERVED)
-        self.optional = requirements(K.TIME_STALE)
         self.context = k - 1
 
     @property
@@ -57,7 +56,6 @@ class StackFrames(Step):
             self.k,
             self.fill,
             observed=batch.get(K.MASK_OBSERVED),
-            stale=batch.get(K.TIME_STALE, None),
         )
         batch.set(self.key, stacked)
         batch.set(loss_mask_key(self.name), has_context)
@@ -78,7 +76,6 @@ class NStepReturn(Step):
         self.requires = requirements(
             K.REWARD, K.TERMINATED, K.TRUNCATED, K.VALID, K.MASK_VALID_ACTION, K.MASK_OBSERVED, K.IS_INIT
         )
-        self.optional = requirements(K.TIME_STALE)
         self.lookahead = n
 
     @property
@@ -105,7 +102,6 @@ class NStepReturn(Step):
             valid_action=batch.get(K.MASK_VALID_ACTION),
             observed=batch.get(K.MASK_OBSERVED),
             is_init=batch.get(K.IS_INIT),
-            stale=batch.get(K.TIME_STALE, None),
         )
         batch.set(K.BOOTSTRAP_REWARD, b.reward)
         batch.set(K.BOOTSTRAP_DISCOUNT, b.discount)
