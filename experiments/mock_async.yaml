@@ -1,0 +1,4 @@
+# The learner in its own process (AsyncDriver); it cannot checkpoint, so the checkpoint hook is off.
+driver: {_target_: AsyncDriver}
+hooks:
+  checkpoint: null

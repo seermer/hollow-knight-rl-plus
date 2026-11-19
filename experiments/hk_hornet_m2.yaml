@@ -1,0 +1,4 @@
+# The Hornet run with the M2 acceptance checks (thresholds on the final metrics).
+defaults:
+  - hk_hornet
+  - /acceptance: hk_m2

@@ -1,0 +1,5 @@
+# Data-efficient Rainbow, Atari 100k (the M1 sanity check) on Freeway.
+defaults:
+  - /experiment/atari_sanity
+env:
+  game: Freeway

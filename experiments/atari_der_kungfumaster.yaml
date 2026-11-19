@@ -1,0 +1,5 @@
+# Data-efficient Rainbow, the published DER setting, on Kung-Fu Master.
+defaults:
+  - /experiment/atari_der
+env:
+  game: KungFuMaster

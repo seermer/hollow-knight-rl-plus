@@ -273,7 +273,7 @@ patches:
     when: {program_supports: spr}
 ```
 
-Applied as `hkrl train algo=rainbow +trick=[drq,spr]`; `hkrl check` shows the patched pipeline without running it.
+Applied by an experiment file's defaults list (`- /trick: [drq, spr]`, 09 §4); `hkrl check` shows the patched pipeline without running it.
 
 ### 7.1 Behaviour-consistent inputs
 

@@ -1,0 +1,4 @@
+# PPO on the mock env.
+defaults:
+  - override /algo: ppo
+  - override /schedule: tiny_onpolicy

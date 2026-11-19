@@ -1,0 +1,5 @@
+# PPO, the CleanRL reference setting, on Pong.
+defaults:
+  - /experiment/atari_ppo
+env:
+  game: Pong

@@ -100,7 +100,7 @@ class EventHook(Protocol):
     def __call__(self, event: Event) -> None: ...
 ```
 
-Logging, checkpointing, video, evaluation summaries and user hooks are all `EventHook`s configured under `hooks.<name>` (`run.yaml` defaults: `log` (`MetricsLogger`), `tensorboard`, `checkpoint`, 07 §4). Add one with `+hooks.<name>={_target_: ...}`, remove one with `~hooks.<name>`. A hook's constructor may take `output_dir` (the run directory, None in library use) and `run` (the built run, read-only); the CLI passes both when the config does not set them, and each hook decides what to do without a directory (the logger only prints; the dashboard and checkpoints stay off). Hooks depend only on event kinds and their payloads, never on program or step names. Hooks never mutate learner state; changes to training go through steps or schedules.
+Logging, checkpointing, video, evaluation summaries and user hooks are all `EventHook`s configured under `hooks.<name>` (`run.yaml` defaults: `log` (`MetricsLogger`), `tensorboard`, `checkpoint`, 07 §4). Add one with `hooks.<name>: {_target_: ...}` in an experiment file, remove one with `hooks.<name>: null`. A hook's constructor may take `output_dir` (the run directory, None in library use) and `run` (the built run, read-only); the CLI passes both when the config does not set them, and each hook decides what to do without a directory (the logger only prints; the dashboard and checkpoints stay off). Hooks depend only on event kinds and their payloads, never on program or step names. Hooks never mutate learner state; changes to training go through steps or schedules.
 
 ## 7. Evaluation
 

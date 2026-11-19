@@ -1,0 +1,9 @@
+# Behaviour cloning on Hornet from your own play: the demonstrations recorded as hornet_demos
+# (hkrl record --config experiments/hk_hornet.yaml --name hornet_demos).
+defaults:
+  - override /env: hk
+  - override /algo: bc
+  - override /schedule: offline
+dataset:
+  roots: [outputs/hornet_demos]
+  tags: [demo]

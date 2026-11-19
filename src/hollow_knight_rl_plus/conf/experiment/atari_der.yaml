@@ -6,7 +6,7 @@
 # 1,600 steps, one update per step. Not stated there and kept as in canonical Rainbow: no sticky actions, noop starts.
 # Dopamine's later "DER" config (n = 10, Nature torso, 512 units, epsilon-greedy) is a different agent.
 # M1's atari_sanity was a looser sanity check (sticky actions, Nature torso, NoisyNet 0.5, no life loss).
-# hkrl train +experiment=atari_der env.game=KungFuMaster
+# Example: experiments/atari_der_kungfumaster.yaml
 defaults:
   - override /algo: rainbow     # patches algo.programs.main below
   - override /env: atari

@@ -1,6 +1,6 @@
 # @package _global_
 # M1 sanity check (00 §6): data-efficient Rainbow (van Hasselt et al. 2019) on Atari 100k.
-# hkrl train +experiment=atari_sanity env.game=Freeway
+# Example: experiments/atari_sanity_freeway.yaml
 defaults:
   - override /algo: rainbow     # patches algo.programs.main below
   - override /env: atari

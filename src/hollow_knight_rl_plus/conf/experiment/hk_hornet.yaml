@@ -1,6 +1,6 @@
 # @package _global_
 # M2: the M1 Rainbow preset on one Hollow Knight fight, step-locked for training, realtime for evaluation.
-# hkrl train +experiment=hk_hornet
+# Example: experiments/hk_hornet.yaml
 defaults:
   - override /algo: rainbow     # patches algo.programs.main below
   - override /env: hk

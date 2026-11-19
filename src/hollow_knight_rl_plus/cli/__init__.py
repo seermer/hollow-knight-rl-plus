@@ -1,12 +1,15 @@
-"""``hkrl [--plugins a,b] <command> [hydra overrides…]`` (spec 09 §4).
+"""``hkrl [--plugins a,b] <command> ...`` (spec 09 §4).
 
-Each command is a ``@hydra.main`` app over the same config tree. ``main`` consumes its own flags and the
-command name, rewrites ``sys.argv`` to ``[prog, *overrides]`` and calls the app, which keeps Hydra's run
-directories, logging and ``--multirun``. Library use: ``compose(overrides)`` then ``train(cfg)``/``check(cfg)``.
+Every experiment is a file: ``hkrl train --config experiments/x.yaml --name x``. The file names its bases in a
+Hydra ``defaults`` list (a packaged bundle such as ``/experiment/hk_hornet``, preset choices such as
+``override /algo: ppo``, tricks as ``/trick: [drq]``, or another file in its own folder by its name) and then sets
+what it changes. The run goes to ``outputs/<name>``; there are no command-line overrides. Library use:
+``compose(overrides)`` or ``compose_file(path)``, then ``train(cfg, out)``/``check(cfg)``.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import sys
@@ -15,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import hydra
+from hydra.errors import HydraException
 from omegaconf import DictConfig, OmegaConf
 
 from .. import plugins
@@ -29,33 +32,15 @@ from ..runtime import acceptance
 
 CONFIG_MODULE = "hollow_knight_rl_plus.conf"
 CONFIG_NAME = "run"
-USAGE = """usage: hkrl [--plugins a,b] <command> [overrides...]
-
-commands:
-  train   build and run a schedule
-  check   compose, patch and validate a config without running it
-  record  record demonstrations: you play, episodes go to <run dir>/episodes (03 §6)
-  resume  resume <run dir>: continue a run from its newest checkpoint
-  eval    eval <run dir> [checkpoint]: play the evaluation phases with a checkpoint, no learning
-  list    list registered components, presets and tricks
-"""
+#: where runs go: ``outputs/<name>``
+OUTPUTS = Path("outputs")
+#: the config group an experiment file and the files beside it are loaded into (09 §4)
+FILE_GROUP = "experiments"
 
 log = logging.getLogger("hkrl")
 
 #: Errors that describe a bad config; the CLI prints them without a traceback.
 CONFIG_ERRORS = (BuildError, PipelineError, PatchError, ScheduleError, RegistryError)
-
-
-def _guarded(fn):
-    def run(cfg: DictConfig) -> None:
-        try:
-            fn(cfg)
-        except CONFIG_ERRORS as e:
-            print(f"error: {e}", file=sys.stderr)
-            sys.exit(1)
-
-    run.__name__ = fn.__name__
-    return run
 
 
 def _prepare(cfg: DictConfig) -> DictConfig:
@@ -68,16 +53,33 @@ def _prepare(cfg: DictConfig) -> DictConfig:
     return out
 
 
+def _searchpath() -> list[str]:
+    extra = [d for d in plugins.registry().config_dirs if d != f"pkg://{CONFIG_MODULE}"]
+    return [f"hydra.searchpath=[{','.join(extra)}]"] if extra else []
+
+
 def compose(overrides: Sequence[str] = ()) -> DictConfig:
-    """Compose the run config without a Hydra run directory (notebooks, tests)."""
+    """Compose the run config from Hydra overrides (library use: notebooks, tests)."""
     from hydra import compose as hydra_compose
     from hydra import initialize_config_module
 
     plugins.registry()
-    extra = [d for d in plugins.registry().config_dirs if d != f"pkg://{CONFIG_MODULE}"]
-    overrides = [*overrides, *([f"hydra.searchpath=[{','.join(extra)}]"] if extra else [])]
     with initialize_config_module(CONFIG_MODULE, version_base="1.3"):
-        return hydra_compose(CONFIG_NAME, overrides=list(overrides))
+        return hydra_compose(CONFIG_NAME, overrides=[*overrides, *_searchpath()])
+
+
+def compose_file(path: str | Path, overrides: Sequence[str] = ()) -> DictConfig:
+    """Compose the run config of an experiment file (09 §4). Every ``.yaml`` beside it is loaded too, so a file
+    can name a sibling as its base (``- base_name`` in its defaults list); all of them apply at the top level."""
+    from hydra.core.config_store import ConfigStore
+
+    path = Path(path)
+    if not path.is_file():
+        raise BuildError(f"no experiment file {path}")
+    store = ConfigStore.instance()
+    for f in sorted(path.parent.glob("*.yaml")):
+        store.store(group=FILE_GROUP, name=f.stem, node=OmegaConf.load(f), package="_global_")
+    return compose([f"+{FILE_GROUP}={path.stem}", *overrides])
 
 
 def summary(build: Build) -> str:
@@ -196,21 +198,6 @@ def _run(cfg: DictConfig, out: Path | None, resume_from: Path | None = None) -> 
     return result
 
 
-@hydra.main(config_path=f"pkg://{CONFIG_MODULE}", config_name=CONFIG_NAME, version_base="1.3")
-@_guarded
-def _train_app(cfg: DictConfig) -> None:
-    from hydra.core.hydra_config import HydraConfig
-
-    result = train(cfg, HydraConfig.get().runtime.output_dir)
-    print(json.dumps(result["metrics"], indent=2))
-
-
-@hydra.main(config_path=f"pkg://{CONFIG_MODULE}", config_name=CONFIG_NAME, version_base="1.3")
-@_guarded
-def _check_app(cfg: DictConfig) -> None:
-    check(cfg)
-
-
 def record(cfg: DictConfig, output_dir: str | Path) -> dict:
     """Record ``record.episodes`` demonstrations with the env in human input mode (03 §6)."""
     from ..data.episodes import EpisodeFileSink
@@ -235,14 +222,6 @@ def record(cfg: DictConfig, output_dir: str | Path) -> dict:
     report = DemoRecorder(env, [sink], episodes=int(opts.get("episodes", 5)), tags=tags).run()
     log.info("%s; episode files in %s", report.summary(), Path(output_dir) / "episodes")
     return {"episodes": len(report.episodes), "steps": report.steps, "unrepresentable": report.unrepresentable}
-
-
-@hydra.main(config_path=f"pkg://{CONFIG_MODULE}", config_name=CONFIG_NAME, version_base="1.3")
-@_guarded
-def _record_app(cfg: DictConfig) -> None:
-    from hydra.core.hydra_config import HydraConfig
-
-    print(json.dumps(record(cfg, HydraConfig.get().runtime.output_dir), indent=2))
 
 
 def _list() -> None:
@@ -276,35 +255,72 @@ def config_options(config_dirs: Sequence[str]) -> dict[str, list[str]]:
     return {g: sorted(n) for g, n in sorted(out.items())}
 
 
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="hkrl", description="Hollow Knight RL: one experiment file per run.")
+    parser.add_argument("--plugins", default="", help="comma-separated plugin modules to load (09 §3.1)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+    for name, text, named in [
+        ("train", "build and run a schedule into outputs/<name>", True),
+        ("check", "compose, patch and validate an experiment without running it", False),
+        ("record", "record demonstrations: you play, episodes go to outputs/<name>/episodes (03 §6)", True),
+    ]:
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--config", required=True, help="the experiment file")
+        if named:
+            p.add_argument("--name", required=True, help="the run's name: its folder outputs/<name>")
+    p = sub.add_parser("resume", help="continue a run from its newest checkpoint")
+    p.add_argument("name", help="the run's name (outputs/<name>)")
+    p = sub.add_parser("eval", help="play the evaluation phases with a checkpoint, no learning")
+    p.add_argument("name", help="the run's name (outputs/<name>)")
+    p.add_argument("checkpoint", nargs="?", help="a checkpoint file (default: the newest)")
+    sub.add_parser("list", help="list registered components, presets and tricks")
+    return parser
+
+
+def _new_run_dir(name: str) -> Path:
+    out = OUTPUTS / name
+    if out.exists():
+        raise BuildError(f"{out} already exists: pick another --name, or continue it with `hkrl resume {name}`")
+    out.mkdir(parents=True)
+    return out
+
+
+def _run_dir(name: str) -> Path:
+    out = OUTPUTS / name
+    if not out.is_dir():
+        raise BuildError(f"no run {out}")
+    return out
+
+
+def _logging(out: Path | None) -> None:
+    """Console, plus ``<run dir>/hkrl.log`` (appended to on resume and eval)."""
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if out is not None:
+        handlers.append(logging.FileHandler(out / "hkrl.log", encoding="utf-8"))
+    fmt = "[%(asctime)s][%(name)s][%(levelname)s] - %(message)s"
+    logging.basicConfig(level=logging.INFO, format=fmt, handlers=handlers, force=True)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args[:1] == ["--plugins"]:
-        if len(args) < 2:
-            sys.exit("--plugins needs a comma-separated list of modules")
-        plugins.load([m for m in args[1].split(",") if m])
-        args = args[2:]
-    if not args or args[0] in ("-h", "--help"):
-        print(USAGE)
-        return
-    command, *overrides = args
-    if command == "list":
+    args = _parser().parse_args(sys.argv[1:] if argv is None else argv)
+    plugins.load([m for m in args.plugins.split(",") if m])
+    if args.command == "list":
         _list()
         return
-    if command in ("resume", "eval"):
-        if not 1 <= len(overrides) <= (1 if command == "resume" else 2):
-            sys.exit(f"usage: hkrl {command} <run dir>" + ("" if command == "resume" else " [checkpoint]"))
-        logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(name)s][%(levelname)s] - %(message)s")
-        try:
-            result = (resume if command == "resume" else evaluate)(*overrides)
-        except CONFIG_ERRORS as e:
-            sys.exit(f"error: {e}")
-        print(json.dumps(result["metrics"], indent=2))
-        return
-    apps = {"train": _train_app, "check": _check_app, "record": _record_app}
-    if command not in apps:
-        sys.exit(f"unknown command {command!r}\n\n{USAGE}")
-    extra = [d for d in plugins.registry().config_dirs if d != f"pkg://{CONFIG_MODULE}"]
-    if extra:
-        overrides.append(f"hydra.searchpath=[{','.join(extra)}]")
-    sys.argv = [f"hkrl {command}", *overrides]
-    apps[command]()
+    try:
+        if args.command == "check":
+            _logging(None)
+            check(compose_file(args.config))
+            return
+        if args.command in ("train", "record"):
+            cfg = compose_file(args.config)  # a broken file fails before the run directory is made
+            out = _new_run_dir(args.name)
+            _logging(out)
+            result = train(cfg, out) if args.command == "train" else record(cfg, out)
+        else:
+            out = _run_dir(args.name)
+            _logging(out)
+            result = resume(out) if args.command == "resume" else evaluate(out, args.checkpoint)
+    except (*CONFIG_ERRORS, HydraException) as e:  # a bad config or experiment file: no traceback
+        sys.exit(f"error: {e}")
+    print(json.dumps(result.get("metrics", result), indent=2))

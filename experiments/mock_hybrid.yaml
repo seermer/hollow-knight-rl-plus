@@ -1,0 +1,5 @@
+# Hybrid actions on the mock env: a type and a duration.
+defaults:
+  - override /env: mock_hybrid
+  - override /algo: ppo_hybrid
+  - override /schedule: tiny_onpolicy

@@ -1,0 +1,4 @@
+# The mock Rainbow run with a trick (random image shifts).
+defaults:
+  - mock_rainbow
+  - /trick: [drq]

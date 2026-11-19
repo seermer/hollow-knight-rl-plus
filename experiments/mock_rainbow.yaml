@@ -1,0 +1,3 @@
+# Rainbow on the mock env (minutes): run.yaml's defaults, nothing changed.
+# hkrl train --config experiments/mock_rainbow.yaml --name mock_rainbow
+{}

@@ -1,4 +1,4 @@
-# Top-level run config (07 §1.1). Choose presets per group; tricks with +trick=[a,b].
+# Top-level run config (07 §1.1). An experiment file (09 §4) picks presets per group and tricks over it.
 defaults:
   - env: mock
   - algo: rainbow
@@ -19,7 +19,7 @@ env_info: {}                  # output only: derived from the env's specs during
 acceptance: {checks: {}}      # thresholds on final metrics, e.g. +acceptance=hk_m2
 record: {episodes: 5, tags: [demo], max_disk_gb: 50}   # hkrl record: demonstrations (03 §6)
 trick: {}
-hooks:                        # event hooks (06 §6): add with +hooks.<name>={...}, remove with ~hooks.<name>
+hooks:                        # event hooks (06 §6): add with hooks.<name>: {...}, remove with hooks.<name>: null
   log: {_target_: MetricsLogger, every_s: "${run.log_every_s}"}   # console summaries, <run dir>/metrics.csv
   tensorboard: {_target_: TensorBoardLogger}                      # live dashboard, <run dir>/tb (tb extra)
   checkpoint: {_target_: Checkpoint, every: {updates: 1000}, keep: 3}   # <run dir>/checkpoints; hkrl resume

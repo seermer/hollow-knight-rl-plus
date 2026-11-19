@@ -1,4 +1,4 @@
-# Seconds-scale offline -> online schedule for wiring tests (+experiment=offline_to_online): 20 offline updates of
+# Seconds-scale offline -> online schedule for wiring tests (with the offline_to_online bundle): 20 offline updates of
 # `pretrain`, then online learning of `main` from fresh replay, then one evaluation episode. It names the programs of
 # experiment/offline_to_online, so it goes with that experiment only.
 phases:

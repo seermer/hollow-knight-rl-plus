@@ -39,7 +39,8 @@ hollow-knight-rl-plus/
     runtime/                logging, checkpointing, timing, seeding
     cli/                    entry points (§4)
     testing/                public contract-test kit for plugin authors (§7)
-    conf/                   Hydra YAML: presets, tricks, run templates
+    conf/                   Hydra YAML: presets, tricks, packaged experiment bundles (bases)
+  experiments/              one file per experiment, what `hkrl train --config` runs (§4)
   tests/                    framework tests (use testing/)
   mods/HKRLBridge/          C# helper mod + protocol schema (08)
   docs/
@@ -148,7 +149,7 @@ The loaded set, with versions, is written into `run.plugins` in the resolved con
 
 ### 3.2 Config search path
 
-The CLI collects config directories from the plugins loaded in §3.1 and passes them to Hydra as `hydra.searchpath` overrides, ahead of `pkg://hollow_knight_rl_plus.conf`. A plugin can therefore add new `algo/`, `trick/`, `env/` options, or shadow a built-in preset by using the same name. Users can also point at a plain directory: `hkrl train hydra.searchpath=[file://./my_conf]`.
+The CLI collects config directories from the plugins loaded in §3.1 and passes them to Hydra as `hydra.searchpath` overrides, ahead of `pkg://hollow_knight_rl_plus.conf`. A plugin can therefore add new `algo/`, `trick/`, `env/` options, or shadow a built-in preset by using the same name. An experiment file and the files beside it are loaded too (§4), so a user's own bases need no plugin.
 
 ### 3.3 Short-name scoping
 
@@ -161,20 +162,31 @@ The registry is keyed by `(group, name)`, so `spec/Categorical` and `action_dist
 
 ## 4. Command line
 
-`hkrl [--plugins a,b] <command> [hydra overrides…]`. Each command is a thin Hydra app over the same config tree, composed from `pkg://hollow_knight_rl_plus.conf` plus plugin search paths.
+`hkrl [--plugins a,b] <command> ...`. **Every experiment is a file** (decided 2026-11-18): `hkrl train --config experiments/hornet_drq.yaml --name hornet_drq`. There are no command-line overrides, so every run has a file in the repo that can be diffed, reviewed and run again.
 
-**Decision:** each command is a function decorated with `@hydra.main` (its own `config_name`). The `hkrl` entry point consumes its own flags and the command name, rewrites `sys.argv` to `[prog, *overrides]`, and calls that function. This keeps Hydra's run directories, logging setup, `--multirun` and tab completion (run directories and `--multirun` verified on Hydra 1.3.8). Notebooks and tests call `hollow_knight_rl_plus.cli.compose(command, overrides)` (Hydra's compose API) and then `cli.train(cfg)` and so on; that path has no run directory unless `run.output_dir` is set.
+```yaml
+# experiments/hornet_drq.yaml
+defaults:
+  - hk_hornet                 # another file beside this one, or a packaged bundle: /experiment/hk_hornet
+  - /trick: [drq]             # tricks; `- override /algo: ppo` picks another preset
+algo:                         # then what it changes
+  programs: {main: {stages: {optimize: {optimizer: {lr: 3.0e-4}}}}}
+```
+
+- **Composition.** The file is a Hydra config applied at the top level over `run.yaml` (no `@package` header needed): its defaults list names its bases, then its own values win. Every `.yaml` beside it is loaded with it (as the config group `experiments`), so a file can name a sibling by its name as a base; bases can chain. The config tree is the one of §3.2: `pkg://hollow_knight_rl_plus.conf` plus plugin search paths. A hook is removed with `hooks.<name>: null`.
+- **Run directory.** `outputs/<name>/`. A name that exists is refused (`hkrl resume <name>` continues a run); the log goes to `<run dir>/hkrl.log`.
+- **No Hydra app.** The CLI composes with Hydra's compose API (`cli.compose_file(path)`); Hydra's own run directories and `--multirun` sweeps are not used (a sweep is one file per value). Notebooks and tests call `cli.compose(overrides)` or `cli.compose_file(path)` and then `cli.train(cfg, out)` and so on; without `out` there is no run directory.
 
 | Command | Purpose |
 |---|---|
-| `hkrl train` | Build and run a schedule; freezes the composed config as `<run dir>/config.yaml` and checkpoints the run (07 §4) |
-| `hkrl resume <run dir>` | Continue a run from its newest checkpoint with its frozen config (07 §4) |
-| `hkrl eval <run dir> [checkpoint]` | Evaluation phases only, from a checkpoint, without learning |
-| `hkrl record` | Demo recorder (03 §6) |
-| `hkrl check` | Compose and validate a config without running anything: key graph, specs, privilege, capabilities, resolved stage order. The fastest way to test a new trick |
+| `hkrl train --config <file> --name <name>` | Build and run a schedule into `outputs/<name>`; freezes the composed config as `<run dir>/config.yaml` and checkpoints the run (07 §4) |
+| `hkrl resume <name>` | Continue a run from its newest checkpoint with its frozen config (07 §4) |
+| `hkrl eval <name> [checkpoint]` | Evaluation phases only, from a checkpoint, without learning |
+| `hkrl record --config <file> --name <name>` | Demo recorder (03 §6), episodes into `outputs/<name>/episodes` |
+| `hkrl check --config <file>` | Compose and validate a config without running anything: key graph, specs, privilege, capabilities, resolved stage order. The fastest way to test a new trick |
 | `hkrl list` | List registered components by group (with the keys each provides), and the presets and tricks of every config group |
 
-`resume` and `eval` take a run directory, not overrides. The M0 feasibility probes stay scripts (`scripts/`, needed only when setting up a machine or a game version); a `dataset` command is deferred until there is a need (datasets load through config today).
+`resume` and `eval` take a run's name. The M0 feasibility probes stay scripts (`scripts/`, needed only when setting up a machine or a game version); a `dataset` command is deferred until there is a need (datasets load through config today).
 
 All commands also work as library calls (see above).
 
@@ -204,7 +216,7 @@ Each trick file starts with `# @package trick.<name>`, using its own file name. 
 | `fn` | Optional `my_pkg.tricks:apply`: a Python function that edits the config, for patches no declarative form can express. It receives the config, the env record spec and the source spec of every program |
 
 - Verified on Hydra 1.3.8: with the header, `+trick=[a,b]` yields `trick.a` and `trick.b` in selection order; a file without it shows up as a stray `trick.patches` key, which is how `hkrl check` detects it.
-- Tricks are enabled with `+trick=[drq,spr]`; the builder applies them in the order of the keys under `trick` (the selection order) and records every applied patch in the run metadata and in `hkrl check` output.
+- Tricks are enabled in an experiment file's defaults list, `- /trick: [drq, spr]` (`+trick=[drq,spr]` in `compose`); the builder applies them in the order of the keys under `trick` (the selection order) and records every applied patch in the run metadata and in `hkrl check` output.
 - Patches are applied in two passes so that key conditions can be answered without constructing anything (07 §2). Pass 1 applies patches under the schema-defining paths `env.*`, `algo.programs.*.source` and the selectors (`actor.selector`, `schedule.phases.*.collect.selector`, whose `behavior/*` keys are part of the record spec), with config conditions only (`source_has_key` or `env_has_key` there is a build error). A pure schema pass then describes the env record spec and each source's spec from config (`describe`, 07 §2). Pass 2 applies all other patches with every condition available; pass-2 patches may not change schema-defining paths, so conditions never need re-evaluation.
 - `run.*` cannot be patched: seeds and tags are read before any patch applies.
 - **A trick depends only on contracts** (decided 2026-11-18): stage names, key names and specs, and the `supports` tags programs declare. Never on names a preset author chose (a program called `main`, a step called `q`, `target` or `frames`): those differ between presets and change over time, and a trick keyed on them breaks silently. A wildcard matches only paths that exist, so a path is itself a condition (`algo.programs.*.stages.after.target` finds only programs with that slot), and a trick that must run after a stage's other modifiers of a key uses a higher `_order_` than theirs (default 0) instead of naming them. A change that needs a preset's own step names is a part swap in that preset (e.g. soft target updates: `after.target: {_target_: TargetUpdate, every: 1, tau: 0.005}`), not a trick. The same rule holds for shared configs: a shared schedule counts `{updates: N}` (all programs), not `updates.main`; an experiment that patches a program by name pins its algorithm in its defaults.

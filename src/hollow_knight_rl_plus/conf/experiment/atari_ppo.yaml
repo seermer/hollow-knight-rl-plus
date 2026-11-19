@@ -3,7 +3,7 @@
 # games (no sticky actions), life loss ends an episode for learning, rewards clipped, 10M agent steps (40M frames).
 # Differences kept: one env instead of 8 (rollouts are 1024 steps of one env, not 8 x 128), no FireReset, the
 # frame stack does not restart at a life loss, 108k-frame episode cap.
-# hkrl train +experiment=atari_ppo env.game=Breakout
+# Example: experiments/atari_ppo_pong.yaml
 defaults:
   - override /env: atari
   - override /algo: ppo

@@ -1,0 +1,8 @@
+# World model on the mock env, learning in imagination.
+defaults:
+  - override /algo: dreamer
+env:
+  size: 36
+model:
+  modules:
+    wm_decoder: {shape: [1, 36, 36]}

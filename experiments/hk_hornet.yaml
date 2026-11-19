@@ -1,0 +1,4 @@
+# Hollow Knight: Rainbow against Hornet (Godhome, hornet_1).
+# Also the config for recording your own play: hkrl record --config experiments/hk_hornet.yaml --name hornet_demos
+defaults:
+  - /experiment/hk_hornet

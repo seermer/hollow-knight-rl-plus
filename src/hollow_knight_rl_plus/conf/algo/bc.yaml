@@ -1,7 +1,7 @@
 # @package _global_
 # Behaviour cloning: a policy trained to predict the recorded action from what the agent saw. Offline: the data
 # comes from episode files (demonstrations or any run), set with dataset.roots and its filters.
-# hkrl train algo=bc schedule=offline dataset.roots=[outputs/<run>] dataset.tags=[demo]
+# Example: experiments/bc_hornet_demos.yaml
 dataset:
   roots: ???
   tags: null

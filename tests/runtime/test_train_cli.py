@@ -1,5 +1,6 @@
 """``hkrl train`` freezes its config and checkpoints the run; ``resume`` continues it and ``eval`` plays it (07 §4)."""
 
+import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -285,3 +286,40 @@ def test_ppo_resume_drops_the_rollout_in_progress(out, kind):
     resume(out)
     final = torch.load(checkpoints(out)[-1], weights_only=False)
     assert final["counters"]["updates"]["main"] > saved["counters"]["updates"]["main"]
+
+
+def test_an_experiment_file_names_its_bases_and_sets_its_changes(out):
+    """09 §4: a file's defaults list picks a packaged bundle, presets, tricks or a sibling file; then its values."""
+    from hollow_knight_rl_plus.cli import compose_file
+
+    (out / "base.yaml").write_text("defaults:\n  - /experiment/atari_sanity\n  - /trick: [drq]\nenv:\n  game: Pong\n")
+    (out / "run.yaml").write_text("defaults:\n  - base\nenv:\n  game: Freeway\nbuffer:\n  capacity: 123\n")
+    cfg = compose_file(out / "run.yaml")
+    assert cfg.env.game == "Freeway" and cfg.buffer.capacity == 123  # the file's own values win over its bases
+    assert list(cfg.trick) == ["drq"] and cfg.algo.programs.main.stages.prepare.nstep.n == 20  # from the bases
+
+
+def test_every_example_experiment_composes():
+    from hollow_knight_rl_plus.cli import compose_file
+
+    files = sorted(Path("experiments").glob("*.yaml"))
+    assert files
+    for f in files:
+        compose_file(f)
+
+
+def test_hkrl_train_runs_a_file_into_outputs_name_and_never_reuses_a_name(out, monkeypatch):
+    from hollow_knight_rl_plus import cli
+
+    monkeypatch.setattr(cli, "OUTPUTS", out)
+    exp = out / "tiny.yaml"
+    exp.write_text(
+        "defaults:\n  - override /schedule: tiny\nenv: {size: 36}\nrun: {device: cpu}\nhooks: {tensorboard: null}\n"
+    )
+    cli.main(["train", "--config", str(exp), "--name", "a"])
+    assert (out / "a" / "config.yaml").exists() and checkpoints(out / "a") and (out / "a" / "hkrl.log").exists()
+    with pytest.raises(SystemExit, match="already exists"):
+        cli.main(["train", "--config", str(exp), "--name", "a"])
+    for handler in logging.getLogger().handlers[:]:  # release hkrl.log so the folder can be removed
+        handler.close()
+        logging.getLogger().removeHandler(handler)

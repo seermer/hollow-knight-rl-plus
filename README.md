@@ -20,28 +20,34 @@ uv sync                          # add --extra hk --extra tb for Hollow Knight a
 
 ```bash
 uv run hkrl list                                   # registered components by group, presets and tricks
-uv run hkrl check                                  # compose, patch and validate; prints the resolved pipeline
-uv run hkrl train                                  # Rainbow on the mock env (minutes)
-uv run hkrl train +trick=[drq]                     # with a trick
-uv run hkrl train +experiment=atari_sanity env.game=Freeway   # data-efficient Rainbow, Atari 100k
-uv run hkrl train +experiment=hk_hornet +acceptance=hk_m2       # Hollow Knight: Hornet, with M2 acceptance checks
-uv run hkrl train algo=ppo schedule=tiny_onpolicy  # PPO on the mock env
-uv run hkrl train +experiment=atari_ppo env.game=Pong            # PPO, CleanRL reference setting
-uv run hkrl train +experiment=atari_der env.game=KungFuMaster    # data-efficient Rainbow, published DER setting
-uv run hkrl train algo=bc schedule=offline dataset.roots=[outputs/<run>]   # behaviour cloning from episode files
-uv run hkrl record +experiment=hk_hornet           # record your own play as demonstrations (game window comes to front)
-uv run hkrl train env=mock_hybrid algo=ppo_hybrid schedule=tiny_onpolicy   # hybrid actions: a type and a duration
-uv run hkrl train algo=dreamer env.size=36 "model.modules.wm_decoder.shape=[1,36,36]"   # world model, learning in imagination
-uv run hkrl train driver._target_=AsyncDriver "~hooks.checkpoint"   # learner in its own process (no checkpoints)
-uv run hkrl resume outputs/<date>/<time>           # continue a stopped run from its newest checkpoint
-uv run hkrl eval outputs/<date>/<time>             # play the evaluation phases with its newest checkpoint
+uv run hkrl check --config experiments/mock_rainbow.yaml                      # compose, patch and validate
+uv run hkrl train --config experiments/mock_rainbow.yaml --name mock_rainbow  # Rainbow on the mock env (minutes)
+uv run hkrl resume mock_rainbow                    # continue a stopped run from its newest checkpoint
+uv run hkrl eval mock_rainbow                      # play the evaluation phases with its newest checkpoint
+uv run hkrl record --config experiments/hk_hornet.yaml --name hornet_demos    # record your own play (game window comes to front)
 ```
 
-Any config value can be overridden on the command line (Hydra syntax). Runs write `config.yaml` (the frozen
-config `resume` and `eval` read; edit it by hand only for a deliberate fix), `checkpoints/` (every 1000 learner
-updates, at the end and when the run stops on an error or Ctrl+C; the newest 3, the newest with the replay),
-`metrics.csv`, `resolved.yaml` and `result.json` to their output directory (`outputs/<date>/<time>/`). Event
-hooks (logging, dashboard, checkpoints, your own) are config: `+hooks.<name>={_target_: ...}`, `~hooks.<name>`.
+Every experiment is a file in `experiments/`, run with `--config <file> --name <name>`; there are no
+command-line overrides. A file names its bases, then sets what it changes:
+
+```yaml
+# experiments/hornet_drq.yaml
+defaults:
+  - hk_hornet                 # another file in experiments/, or a packaged bundle: /experiment/hk_hornet
+  - /trick: [drq]             # tricks; `- override /algo: ppo` picks another preset
+algo:
+  programs: {main: {stages: {optimize: {optimizer: {lr: 3.0e-4}}}}}
+```
+
+The examples in `experiments/`: the mock env with Rainbow, a trick, PPO, hybrid actions, a world model and the
+async learner; Atari (`atari_sanity_freeway`, `atari_der_kungfumaster`, `atari_ppo_pong`); Hollow Knight
+(`hk_hornet`, `hk_hornet_m2` with the M2 acceptance checks, `bc_hornet_demos` cloning your recorded play).
+
+A run goes to `outputs/<name>/` (a name that exists is refused) and writes `config.yaml` (the frozen config
+`resume` and `eval` read; edit it by hand only for a deliberate fix), `checkpoints/` (every 1000 learner updates,
+at the end and when the run stops on an error or Ctrl+C; the newest 3, the newest with the replay), `metrics.csv`,
+`hkrl.log`, `resolved.yaml` and `result.json`. Event hooks (logging, dashboard, checkpoints, your own) are config:
+`hooks.<name>: {_target_: ...}`, removed with `hooks.<name>: null`.
 
 ## Watching a run
 
@@ -53,7 +59,7 @@ hooks (logging, dashboard, checkpoints, your own) are config: `+hooks.<name>={_t
 - **Terminal:** a progress line every 30 s. **Files:** `metrics.csv` (every value), `episodes/epNNNNNNNN/`
   (per episode: `obs-pixels.mkv`, what the agent saw as a lossless video any player opens; `records/`, what it did and got; `meta.json`), `result.json` at the end with the acceptance table.
 - **Stopping:** Ctrl+C in the run's terminal saves a checkpoint, closes the game and restores its settings;
-  `hkrl resume <run dir>` continues later.
+  `hkrl resume <name>` continues later.
 
 While a Hollow Knight run trains, use the PC normally. The game window opens in front when it starts; move it back
 with Alt+Tab. After that it sits behind other windows and keyboard

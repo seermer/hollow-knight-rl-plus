@@ -1,0 +1,6 @@
+# The Hornet run with random image shifts (DrQ) and a higher learning rate.
+defaults:
+  - hk_hornet                 # another file in experiments/, or a packaged bundle: /experiment/hk_hornet
+  - /trick: [drq]             # tricks; `- override /algo: ppo` picks another preset
+algo:
+  programs: {main: {stages: {optimize: {optimizer: {lr: 3.0e-4}}}}}
