@@ -13,7 +13,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12. CUDA wheels come from
 `pyproject.toml`).
 
 ```bash
-uv sync                          # add --extra tb for the live dashboard
+uv sync
 ```
 
 ## Commands

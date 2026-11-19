@@ -13,11 +13,11 @@ dependencies = [
     "hydra-zen",
     "numpy",
     "imageio-ffmpeg>=0.8.1",
+    "tensorboard",
 ]
 
 [project.optional-dependencies]
 atari = ["gymnasium[atari]", "opencv-python-headless"]
-tb = ["tensorboard"]
 
 [dependency-groups]
 dev = ["pytest", "ruff", "pyright", "import-linter", "gymnasium[atari]", "opencv-python-headless"]  # atari: tests and the M1 sanity check

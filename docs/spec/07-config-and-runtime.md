@@ -37,7 +37,6 @@ conf/
   schedule/                 phase templates and runs
   driver/                   sync (async later)
   hooks/                    logging, eval, checkpoint, video
-  logger/                   tensorboard, csv
   acceptance/               milestone acceptance checks with per-run thresholds (00 §6)
   experiment/               `# @package _global_` bundles of group choices and overrides (e.g. atari_sanity)
 ```

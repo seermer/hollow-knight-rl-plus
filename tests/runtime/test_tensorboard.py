@@ -4,13 +4,9 @@ import shutil
 import uuid
 from pathlib import Path
 
-import pytest
-
 from hollow_knight_rl_plus.core.counters import CounterSnapshot
 from hollow_knight_rl_plus.core.env import EpisodeSummary
 from hollow_knight_rl_plus.core.events import Event
-
-pytest.importorskip("tensorboard")
 
 
 def test_metrics_and_episodes_reach_tensorboard():

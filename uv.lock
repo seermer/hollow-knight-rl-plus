@@ -339,6 +339,7 @@ dependencies = [
     { name = "hydra-zen" },
     { name = "imageio-ffmpeg" },
     { name = "numpy" },
+    { name = "tensorboard" },
     { name = "tensordict" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -349,9 +350,6 @@ dependencies = [
 atari = [
     { name = "gymnasium", extra = ["atari"] },
     { name = "opencv-python-headless" },
-]
-tb = [
-    { name = "tensorboard" },
 ]
 
 [package.dev-dependencies]
@@ -373,13 +371,13 @@ requires-dist = [
     { name = "imageio-ffmpeg", specifier = ">=0.8.1" },
     { name = "numpy" },
     { name = "opencv-python-headless", marker = "extra == 'atari'" },
-    { name = "tensorboard", marker = "extra == 'tb'" },
+    { name = "tensorboard" },
     { name = "tensordict", specifier = "==0.15.*" },
     { name = "torch", marker = "sys_platform != 'linux' and sys_platform != 'win32'", specifier = "==2.15.*" },
     { name = "torch", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = "==2.15.*", index = "https://download.pytorch.org/whl/cu132" },
     { name = "torchrl", specifier = "==0.15.*" },
 ]
-provides-extras = ["atari", "tb"]
+provides-extras = ["atari"]
 
 [package.metadata.requires-dev]
 dev = [

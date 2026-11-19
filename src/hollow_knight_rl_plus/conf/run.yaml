@@ -21,5 +21,5 @@ record: {episodes: 5, tags: [demo], max_disk_gb: 50}   # hkrl record: demonstrat
 trick: {}
 hooks:                        # event hooks (06 §6): add with hooks.<name>: {...}, remove with hooks.<name>: null
   log: {_target_: MetricsLogger, every_s: "${run.log_every_s}"}   # console summaries, <run dir>/metrics.csv
-  tensorboard: {_target_: TensorBoardLogger}                      # live dashboard, <run dir>/tb (tb extra)
+  tensorboard: {_target_: TensorBoardLogger}                      # live dashboard, <run dir>/tb
   checkpoint: {_target_: Checkpoint, every: {updates: 1000}, keep: 3}   # <run dir>/checkpoints; hkrl resume

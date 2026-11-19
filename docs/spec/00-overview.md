@@ -91,7 +91,6 @@ Every row is a slot: an interface, a config group or path, and the implementatio
 | Orch | `schedule` | `Schedule` of `Phase`s | warm-up, episode-boundary, sync-ratio, offline, eval | adaptive / curriculum |
 | Orch | `driver` | `Driver` | `SyncDriver` | `AsyncDriver` (process) |
 | Orch | `hooks.<name>` | `EventHook` | logging, eval, checkpoint, video | anything |
-| Runtime | `logger.backends` | `LoggerBackend` | TensorBoard, CSV | W&B |
 | Runtime | `hkrl --plugins`, `HKRL_PLUGINS`, entry point `hollow_knight_rl_plus.plugins` | `register(PluginContext)` | `builtin` | any package (09 §3.1) |
 | Runtime | `trick.<name>` | patch file (09 §5) | drq, resets, … | any |
 

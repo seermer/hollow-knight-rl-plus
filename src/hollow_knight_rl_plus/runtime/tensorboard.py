@@ -2,9 +2,9 @@
 
     tensorboard --logdir outputs
 
-Needs the ``tb`` extra. The x-axis is environment steps. ``episode/<mode>/*`` has one point per episode (return,
-length, win, reward per term, how it ended); everything else is the run's metrics as the driver reports them
-(losses, phase summaries, ``env/*`` health).
+The x-axis is environment steps. ``episode/<mode>/*`` has one point per episode (return, length, win, reward per
+term, how it ended); everything else is the run's metrics as the driver reports them (losses, phase summaries,
+``env/*`` health).
 """
 
 from __future__ import annotations

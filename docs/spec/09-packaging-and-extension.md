@@ -79,13 +79,11 @@ Shape of the file once implementation starts (versions are placeholders; the loc
 name = "hollow-knight-rl-plus"
 requires-python = ">=3.12"
 dependencies = [            # core: enough for MockEnv, Atari-free tests, offline learning
-  "torch", "tensordict", "torchrl", "gymnasium", "hydra-core", "hydra-zen", "numpy",
+  "torch", "tensordict", "torchrl", "gymnasium", "hydra-core", "hydra-zen", "numpy", "tensorboard",
 ]
 
 [project.optional-dependencies]
 atari   = ["gymnasium[atari]"]
-tb      = ["tensorboard"]
-wandb   = ["wandb"]
 
 [dependency-groups]
 dev = ["pytest", "ruff", "pyright", "import-linter"]
