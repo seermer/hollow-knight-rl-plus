@@ -115,11 +115,8 @@ class Actor:
         self.plan, self.selector, self.action_spec = plan, selector, action_spec
         self.device = torch.device(device)
         self.modules = self.model.acting
-        need = {k for s in plan.steps for k in s.requires} | set(plan.module_inputs) | {K.IS_INIT}
-        need |= set(plan.selector_inputs)
-        # keys the acting steps create (not ones they modify in place) are not in records
-        need -= {k for s in plan.steps for k in s.provides} - {k for s in plan.steps for k in s.requires}
-        self.history = ActorHistory(plan.history, sorted(k for k in need if k != K.MASK_OBSERVED))
+        # what the acting path reads from records (keys the acting steps create are not in them; 04 §4.1)
+        self.history = ActorHistory(plan.history, sorted(k for k in plan.record_inputs if k != K.MASK_OBSERVED))
         self.layout = WindowLayout(past=plan.history - 1, trained=1, future=0)
         # acting steps that read earlier decisions (e.g. PreviousAction): the history keeps each record's action
         self._history_actions = any(k[:1] == K.ACTION for k in self.history.keys)
@@ -147,7 +144,9 @@ class Actor:
         reading a record key the history does not keep is refused rather than silently starved."""
         if not selector.compatible(self.action_spec):
             raise ValueError(f"{type(selector).__name__} is not compatible with the action spec {self.action_spec}")
-        record_keys = [k for k in (*selector.requires, *selector.optional) if k in self.plan.spec]
+        reads = (*selector.requires, *selector.optional)
+        derived = self.plan.step_outputs  # made each decision (a key or anything nested below it)
+        record_keys = [k for k in reads if k in self.plan.spec and not any(K.is_under(k, m) for m in derived)]
         missing = [K.key_str(k) for k in record_keys if k not in self.history.keys]
         if missing:
             raise ValueError(

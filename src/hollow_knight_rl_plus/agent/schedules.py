@@ -7,6 +7,7 @@ import math
 from collections.abc import Sequence
 from typing import Protocol
 
+from ..core.conditions import counter_value
 from ..core.counters import CounterSnapshot
 
 
@@ -15,10 +16,8 @@ class ScalarSchedule(Protocol):
 
 
 def _counter(counters: CounterSnapshot, name: str) -> float:
-    """``env_steps``, ``episodes``, ``wall_s`` or ``updates.<program>``."""
-    if name.startswith("updates."):
-        return float(counters.updates.get(name.split(".", 1)[1], 0))
-    return float(getattr(counters, name))
+    """A counter by its config name, as conditions read it (06 §8)."""
+    return counter_value(counters, name)
 
 
 class Constant:

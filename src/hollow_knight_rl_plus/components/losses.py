@@ -94,7 +94,7 @@ class _PolicyStep(Step):
     def _init_policy(self, dist: Policy | None, logits_key: Key, action_key: Key, *extra: Key) -> None:
         self.dist = default_policy(dist, logits_key, action_key)
         self.requires = requirements(*self.dist.requires, *self.dist.action_keys, *extra)
-        self.optional = requirements(*self.dist.optional, K.MASK_ACTION)
+        self.optional = requirements(*self.dist.optional)
 
     def _check(self, available: Composite) -> None:
         try:
@@ -247,7 +247,6 @@ class CQLPenalty(Step):
         self.alpha = alpha
         self.q_key, self.action_key = as_key(q_key), as_key(action_key)
         self.requires = requirements(self.q_key, self.action_key)
-        self.optional = requirements(K.MASK_ACTION)
 
     @property
     def provides(self) -> tuple[NormKey, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -259,13 +258,8 @@ class CQLPenalty(Step):
 
     def __call__(self, batch: TensorDict, ctx: LearnerContext) -> TensorDict:
         q = batch.get(self.q_key)
-        legal = batch.get(K.MASK_ACTION, None)
-        if legal is not None:
-            q_all = q.masked_fill(~legal.bool(), torch.finfo(q.dtype).min)
-        else:
-            q_all = q
         data = q.gather(-1, batch.get(self.action_key).long()[..., None]).squeeze(-1)
-        gap = masked_mean(q_all.logsumexp(-1) - data, loss_mask(batch, ctx.layout))
+        gap = masked_mean(q.logsumexp(-1) - data, loss_mask(batch, ctx.layout))
         ctx.scalars.set(("loss", self.name), self.alpha * gap)
         ctx.scalars.set(("metric", self.name, "gap"), gap.detach())
         return batch

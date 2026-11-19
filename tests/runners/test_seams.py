@@ -8,8 +8,16 @@ import torch
 from tensordict import TensorDict
 
 from hollow_knight_rl_plus.agent.schedules import Linear
-from hollow_knight_rl_plus.agent.selectors import ActionSelector, EpsilonGreedy, Greedy, Uniform
+from hollow_knight_rl_plus.agent.selectors import (
+    ActionSelector,
+    Greedy,
+    MaskedEpsilonGreedy,
+    MaskedGreedy,
+    MaskedUniform,
+    Uniform,
+)
 from hollow_knight_rl_plus.components.after import UpdatePriorities
+from hollow_knight_rl_plus.components.targets import MaskedArgmax
 from hollow_knight_rl_plus.core.counters import Counters, CounterSnapshot
 from hollow_knight_rl_plus.core.env import EnvHealth
 from hollow_knight_rl_plus.core.events import Event
@@ -65,8 +73,10 @@ class FaultyAdapter(GymAdapter):
         )
 
 
-def runner_for(env, selector=None, selectors=(), commit="episode", **kw):
-    algo, counters, spec, buffer = build_rainbow(env, selectors=[selector or Greedy(), *selectors])
+def runner_for(env, selector=None, selectors=(), commit="episode", next_action=None, **kw):
+    algo, counters, spec, buffer = build_rainbow(
+        env, selectors=[selector or Greedy(), *selectors], next_action=next_action
+    )
     sink = BufferSink(buffer, commit=commit)
     runner = Runner(
         env, algo, counters, spec, selector or Greedy(), {"replay": sink}, seed=0, phase_selectors=list(selectors), **kw
@@ -85,9 +95,11 @@ def test_episodes_do_not_leak_across_phases():
     assert len(buffer) == 5 and not sink._staged  # the cut training episode was committed, nothing leaked
 
 
-@pytest.mark.parametrize("selector", [Uniform(), Greedy(), EpsilonGreedy(1.0)], ids=lambda s: type(s).__name__)
-def test_action_masks_reach_every_selector(selector):
-    runner, buffer, _, _ = runner_for(MaskedAdapter(episode_length=6), selector=selector)
+@pytest.mark.parametrize(
+    "selector", [MaskedUniform(), MaskedGreedy(), MaskedEpsilonGreedy(1.0)], ids=lambda s: type(s).__name__
+)
+def test_action_masks_reach_every_masked_selector(selector):
+    runner, buffer, _, _ = runner_for(MaskedAdapter(episode_length=6), selector=selector, next_action=MaskedArgmax())
     assert ("mask", "action") in runner.collector.actor.history.keys
     runner.collector.open()
     runner.learner.publish_weights()
@@ -99,10 +111,15 @@ def test_action_masks_reach_every_selector(selector):
     runner.collector.close()
 
 
-def test_target_reads_the_mask_at_the_bootstrap_record():
-    runner, *_ = runner_for(MaskedAdapter())
+def test_target_reads_the_mask_at_the_bootstrap_record_only_when_masked():
+    runner, *_ = runner_for(MaskedAdapter(), next_action=MaskedArgmax())
     plan = runner.learner.algorithm.runners["main"].plan
     assert plan.margins[("target", "probs")][1] >= 3  # reach into the future includes mask/action at t + n
+    step = plan.stages["targets"][0]
+    assert ("mask", "action") in step.requires
+    runner, *_ = runner_for(MaskedAdapter())  # default Argmax, as in Rainbow: the mask is not read
+    step = runner.learner.algorithm.runners["main"].plan.stages["targets"][0]
+    assert ("mask", "action") not in step.requires and ("mask", "action") not in step.optional
 
 
 def test_phase_selector_inputs_are_planned():
@@ -233,3 +250,17 @@ def test_metrics_logger_writes_long_format():
     rows = path.read_text().splitlines()
     assert rows[0] == ",".join(CSV_FIELDS)
     assert rows[1:] == ["p,3,1,2,a,1.0", "p,3,1,2,b,2.0"]
+
+
+def test_metrics_logger_steps_per_second_count_from_run_start(monkeypatch):
+    import hollow_knight_rl_plus.runtime.logging as logging_mod
+
+    now = [100.0]
+    monkeypatch.setattr(logging_mod.time, "monotonic", lambda: now[0])
+    lines = []
+    log = MetricsLogger(None, every_s=0.0, echo=lines.append)
+    now[0] = 150.0  # building and launching take time; it does not count
+    log(Event("run_start", CounterSnapshot(env_steps=500), {}))  # a resume starts from its restored counters
+    now[0] = 160.0
+    log(Event("metrics", CounterSnapshot(env_steps=1500), {"metrics": {}, "phase": "p"}))
+    assert "sps=100" in lines[-1]

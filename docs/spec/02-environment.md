@@ -187,8 +187,9 @@ The helper mod also keeps the game running in the background, exposes signals, a
 ```python
 class ActionCodec(Protocol):
     action_spec: Composite                                   # fields of action/*
-    requires_signals: tuple[Key, ...]                        # signals decode() and mask() may read; checked for privilege (01 §5)
+    requires_signals: tuple[Key, ...]                        # record keys decode() and mask() receive; checked for privilege (01 §5)
     state_spec: Composite                                    # empty for stateless codecs
+    mask_spec: Composite                                     # leaves mask() returns, under mask/ (e.g. action: Binary(N)); empty = no mask
     def initial_state(self) -> TensorDict: ...               # called at every reset
     def decode(self, action: TensorDict, signals: TensorDict, state: TensorDict,
                tick_s: float) -> tuple[InputTimeline, TensorDict]: ...                   # timeline + next state
@@ -199,7 +200,7 @@ class ActionCodec(Protocol):
     required_capabilities: InputCapabilities                 # e.g. axes=True for analog codecs
 ```
 
-The env passes `decode()` and `mask()` only the signals listed in `requires_signals`, so an undeclared read fails rather than leaking. Codecs and masks are part of the acting path: a codec that read privileged signals could steer inputs with internal state, and a mask computed from them would reveal it to the selector. Both are covered by the privilege check (01 §5 step 6).
+The env passes `decode()` and `mask()` only the keys listed in `requires_signals` (for `decode()`, from the record the action was chosen on), so an undeclared read fails rather than leaking. When `mask_spec` is not empty the env calls `mask()` after every record with the codec state the next `decode()` uses and writes the result into the record (`mask/action`); the mask leaf is privileged if any key the codec reads is. Codecs and masks are part of the acting path: a codec that read privileged signals could steer inputs with internal state, and a mask computed from them would reveal it to the selector. The build refuses a codec whose `requires_signals` are privileged unless `run.allow_privileged_acting`; a mask reaches the selector only through the masked selectors (04 §3), where the acting-path check covers it (01 §5 step 6). Nothing applies a mask by default.
 
 | Codec | `action_spec` fields | Phase |
 |---|---|---|
@@ -212,6 +213,8 @@ The env passes `decode()` and `mask()` only the signals listed in `requires_sign
 Codecs are stateful only through this explicit state (e.g. a hold still in progress from the previous tick). The env owns it: it calls `initial_state()` at reset, passes the state into every `decode()` and `mask()`, keeps the returned state, and stores the state used at tick `k` under `input/codec_state/*` of record `k` (spec from `state_spec`). With an action delay (§2.1), `decode()` runs on the action executed at that tick, so the state follows execution order. The demo recorder threads the state through `encode()` the same way. A stateless codec returns its input state unchanged, so replacing it with a stateful one needs no change to the env loop. Codec state that the policy should see is exposed through a non-privileged observation, as with `obs/pending_actions`.
 
 ## 5. Frames, observations, signals
+
+Implementations: `ModFrameSource` (`envs/hk/mod_frames.py`, the `env=hk` default: frames shared by the helper mod, 08 §4.4) and `WgcFrameSource` (`envs/hk/capture.py`, window capture). `HKEnv` takes them through a part, `env.frames` (`envs/hk/frames.py`, registry group `frames`): `ModFrames(size, readback, flip_y)` or `WgcFrames(marker)`, chosen with the config group `env/frames=mod|wgc` (`conf/env/frames/`; settings by override, e.g. `env.frames.readback=async`). A part states what to ask the mod for at hello, whether its frames carry their game frame (`exact`), whether frames stop while the window is minimised (`needs_visible`; a reset then restores the window first), and opens the `FrameSource`; a new source is a new part, with no change to `HKEnv`.
 
 ```python
 @dataclass

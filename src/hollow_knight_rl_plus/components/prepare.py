@@ -156,19 +156,21 @@ class RandomShift(Step):
 
     def __call__(self, batch: TensorDict, ctx: StepContext) -> TensorDict:
         for k in self.keys:
-            batch.set(k, random_shift(batch.get(k), self.pad))
+            batch.set(k, random_shift(batch.get(k), self.pad, ctx.rng))
         return batch
 
 
-def random_shift(x: torch.Tensor, pad: int) -> torch.Tensor:
+def random_shift(x: torch.Tensor, pad: int, generator: torch.Generator | None = None) -> torch.Tensor:
+    """Pad by replication, then crop back at a random offset per image (shifts drawn from ``generator``)."""
     if pad == 0:
         return x
     lead, (c, h, w) = x.shape[:-3], x.shape[-3:]
     flat = x.reshape(-1, c, h, w)
     n = flat.shape[0]
     padded = torch.nn.functional.pad(flat.float(), (pad, pad, pad, pad), mode="replicate")
-    sy = torch.randint(0, 2 * pad + 1, (n,), device=x.device)
-    sx = torch.randint(0, 2 * pad + 1, (n,), device=x.device)
+    gdev = generator.device if generator is not None else x.device
+    sy = torch.randint(0, 2 * pad + 1, (n,), generator=generator, device=gdev).to(x.device)
+    sx = torch.randint(0, 2 * pad + 1, (n,), generator=generator, device=gdev).to(x.device)
     rows = (sy[:, None] + torch.arange(h, device=x.device))[:, :, None]  # [n, h, 1]
     cols = (sx[:, None] + torch.arange(w, device=x.device))[:, None, :]  # [n, 1, w]
     out = padded[torch.arange(n, device=x.device)[:, None, None], :, rows, cols]  # [n, h, w, c]

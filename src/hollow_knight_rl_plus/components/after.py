@@ -98,7 +98,7 @@ class KLEarlyStop(Step):
         self.target_kl = target_kl
         self.dist = default_policy(dist, logits_key, action_key)
         self.requires = requirements(*self.dist.requires, *self.dist.action_keys, K.BEHAVIOR_LOG_PROB)
-        self.optional = requirements(*self.dist.optional, K.MASK_ACTION)
+        self.optional = requirements(*self.dist.optional)
 
     def describe(self, available: Composite, model: ModelInfo) -> Composite:
         return Composite()

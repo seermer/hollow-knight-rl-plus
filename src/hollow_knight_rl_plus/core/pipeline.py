@@ -330,6 +330,8 @@ class ActingPlan:
     spec: Composite  # specs after the acting steps; acting modules read from it
     module_inputs: list[NormKey]
     selector_inputs: list[NormKey]  # record keys the selector reads (required and present optional ones)
+    record_inputs: list[NormKey]  # what the actor's history keeps: keys read from records, in plan order
+    step_outputs: list[NormKey]  # keys the acting steps create (computed each decision, not kept in records)
 
 
 def plan_acting(
@@ -365,6 +367,9 @@ def plan_acting(
             raise PipelineError(f"actor: acting modules {list(modules)} need {key_str(key)}; nothing provides it")
         for leaf in leaves:
             margin = _max(margin, plan.margins.get(leaf, (0, 0)))
+    for key in (*selector_requires, *selector_optional):  # a selector may read what acting steps derive
+        for leaf in _matching_leaves(plan.final_spec, key):
+            margin = _max(margin, plan.margins.get(leaf, (0, 0)))
     if margin[1] > 0:
         raise PipelineError(f"actor: acting steps read {margin[1]} records ahead; acting steps must have lookahead 0")
     try:
@@ -388,10 +393,35 @@ def plan_acting(
     missing = [key_str(k) for k in selector_requires if k not in outputs and not _matching_leaves(plan.final_spec, k)]
     if missing:
         raise PipelineError(f"actor: the selector needs {missing}; neither acting modules nor the record provide it")
+    selector_inputs = [k for k in selector_keys if _matching_leaves(plan.final_spec, k)]
     return ActingPlan(
         steps=plan.stages["prepare"],
         history=margin[0] + 1,
         spec=plan.final_spec,
         module_inputs=list(inputs),
-        selector_inputs=[k for k in selector_keys if _matching_leaves(plan.final_spec, k)],
+        selector_inputs=selector_inputs,
+        record_inputs=_record_inputs(source, plan.stages["prepare"], [*inputs, *selector_inputs]),
+        step_outputs=list(dict.fromkeys(k for s in plan.stages["prepare"] for k in s.provides)),
     )
+
+
+def _record_inputs(source: Composite, steps: Sequence[Step], later: Sequence[NormKey]) -> list[NormKey]:
+    """The keys the acting path reads from records: walking the steps in order, every read (required, or optional
+    and in the record) that no earlier step created; then the modules' and selector's inputs likewise."""
+    made: set[NormKey] = set()
+    out: list[NormKey] = [K.IS_INIT]
+
+    def take(key: NormKey) -> None:
+        if not any(is_under(key, m) for m in made) and key not in out:
+            out.append(key)
+
+    for step in steps:
+        for key in step.requires:
+            take(key)
+        for key in step.optional:
+            if _matching_leaves(source, key):
+                take(key)
+        made |= set(step.provides)
+    for key in later:
+        take(key)
+    return out

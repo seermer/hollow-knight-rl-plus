@@ -33,3 +33,9 @@ class Learner:
         self.version += 1
         self.sync.publish(self.algorithm.model, self.version, self.algorithm.acting_step_states())
         self.updates_since_publish = 0
+
+    def state_dict(self) -> dict:
+        return {"version": self.version, "updates_since_publish": self.updates_since_publish}
+
+    def load_state_dict(self, sd: dict) -> None:
+        self.version, self.updates_since_publish = int(sd["version"]), int(sd["updates_since_publish"])

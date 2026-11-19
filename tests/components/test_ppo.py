@@ -6,7 +6,7 @@ from tensordict import TensorDict
 
 from hollow_knight_rl_plus import plugins
 from hollow_knight_rl_plus.agent.distributions import CategoricalDist
-from hollow_knight_rl_plus.agent.selectors import ActorContext, Sample
+from hollow_knight_rl_plus.agent.selectors import ActorContext, MaskedSample, Sample
 from hollow_knight_rl_plus.cli import compose
 from hollow_knight_rl_plus.components.algorithm import StalePolicyError
 from hollow_knight_rl_plus.core import keys as K
@@ -248,13 +248,14 @@ def test_sample_selector_writes_the_behaviour_log_prob_of_legal_actions():
         action_spec=Composite(index=Categorical(3)),
         rng=torch.Generator().manual_seed(0),
     )
-    out = Sample()(td, ctx)
+    assert set(Sample()(td, ctx)["action", "index"].tolist()) == {0, 1, 2}  # the mask is ignored
+    out = MaskedSample()(td, ctx)
     a = out["action", "index"]
     assert set(a.tolist()) == {0, 2}
     expected = CategoricalDist(logits, legal).log_prob(a)
     assert torch.allclose(out["behavior", "log_prob"], expected)
     assert torch.allclose(expected[a == 0], torch.tensor(2.0) - torch.logsumexp(torch.tensor([2.0, -1.0]), 0))
-    assert (Sample(mode=True)(td, ctx)["action", "index"] == 0).all()
+    assert (MaskedSample(mode=True)(td, ctx)["action", "index"] == 0).all()
 
 
 def test_ppo_learns_mock_env():
@@ -306,12 +307,16 @@ def test_life_loss_ends_returns_but_not_the_game():
 
 def test_augmentation_before_a_behaviour_comparison_is_refused():
     """DrQ's random shift changes the frames after acting; PPO's ratio would compare against a representation the
-    actor never saw (05 §7.1). The trick skips PPO by default; forced in, the build fails and names it."""
+    actor never saw (05 §7.1). PPO does not declare the tag, so the trick is refused; forced in, the build fails and
+    names it."""
     from hollow_knight_rl_plus.core.pipeline import PipelineError
 
     with pytest.raises(PipelineError, match=r"ClippedSurrogate.*augment"):
         ppo_build("+algo.programs.main.supports=[obs_augmentation]", "+trick=[drq]")
-    assert [p.trick for p in ppo_build("+trick=[drq]").patches] == []
+    from hollow_knight_rl_plus.core.patches import PatchError
+
+    with pytest.raises(PatchError, match="changed nothing"):  # PPO does not declare obs_augmentation
+        ppo_build("+trick=[drq]")
     rainbow = build_run(
         compose(["env.size=36", "schedule=tiny", "run.device=cpu", "+trick=[drq]"]), plugins.registry(), device="cpu"
     )

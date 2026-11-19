@@ -53,6 +53,7 @@ def _shift_right(x: Tensor, i: int, fill: float | bool, dim: int) -> Tensor:
     """``out[t] = x[t - i]`` along ``dim``, with ``fill`` before the start."""
     if i == 0:
         return x
+    i = min(i, x.shape[dim])  # shifted past the start: all fill
     pad_shape = list(x.shape)
     pad_shape[dim] = i
     pad = torch.full(pad_shape, fill, dtype=x.dtype, device=x.device)

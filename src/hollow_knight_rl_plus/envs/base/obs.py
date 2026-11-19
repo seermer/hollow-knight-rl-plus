@@ -57,12 +57,12 @@ class PixelObs:
         img = frame
         if self.crop is not None:
             img = img[self._cut(img, self.crop)]
-        if img.ndim == 3 and img.shape[2] == 4:
-            img = img[:, :, :3]
+        bgra = img.ndim == 3 and img.shape[2] == 4
         if self.grayscale:
-            img = cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+            if img.ndim == 3:
+                img = cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_BGRA2GRAY if bgra else cv2.COLOR_BGR2GRAY)
         elif img.ndim == 3:
-            img = cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_BGR2RGB)
+            img = cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_BGRA2RGB if bgra else cv2.COLOR_BGR2RGB)
         else:
             raise ValueError("RGB observations need a colour frame")
         if self.masks:

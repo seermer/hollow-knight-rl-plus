@@ -83,3 +83,8 @@ def test_projection_exact_atoms_and_clipping():
     assert project_categorical(probs, support, torch.tensor([1.0]), torch.tensor([1.0]))[0].tolist() == [0, 0, 0, 1, 0]
     assert project_categorical(probs, support, torch.tensor([9.0]), torch.tensor([1.0]))[0].tolist() == [0, 0, 0, 0, 1]
     assert project_categorical(probs, support, torch.tensor([0.0]), torch.tensor([0.0]))[0].tolist() == [1, 0, 0, 0, 0]
+
+
+def test_stacking_more_frames_than_the_window_has_pads():
+    out, _ = stack_frames(frames_of([7]), torch.ones(1, 1, dtype=torch.bool), k=4, fill="zeros")
+    assert out.shape == (1, 1, 4, 1) and out[0, 0, :, 0].tolist() == [0, 0, 0, 7]

@@ -29,7 +29,7 @@ def register(ctx: PluginContext) -> None:
     from .components import after, algorithm, forward, losses, optimize, prepare, reward, targets, world_model
     from .data.datasets import DatasetSource, MixtureSource
     from .data.episodes import EpisodeFileSink
-    from .data.replay import AnchorSampler
+    from .data.replay import AnchorSampler, ReplayBuffer
     from .data.sinks import BufferSink
     from .data.sources import BufferSource, RolloutSource
     from .envs.atari import atari
@@ -50,6 +50,10 @@ def register(ctx: PluginContext) -> None:
     for obj in (MacroDiscrete, Parameterized, BinnedParameterized):
         ctx.component(obj, group="action_codec")
     ctx.component(PixelObs, group="obs_pipeline")
+    from .envs.hk.frames import ModFrames, WgcFrames
+
+    for obj in (ModFrames, WgcFrames):
+        ctx.component(obj, group="frames")
     for obj in (reward.SignalDelta, reward.EventBonus, reward.StepPenalty):
         ctx.component(obj, group="reward_term")
     for obj in (reward.OnEvent, reward.StepLimit):
@@ -90,6 +94,8 @@ def register(ctx: PluginContext) -> None:
     )
     ctx.component(forward.SequenceForward, group="step")
     ctx.component(targets.CategoricalTarget, group="step", provides=["target/probs"])
+    for obj in (targets.Argmax, targets.MaskedArgmax):
+        ctx.component(obj, group="next_action")
     ctx.component(targets.ComputeValues, group="step", provides=["aux/value_old"])
     ctx.component(targets.GAE, group="step", provides=["target/advantage", "target/return"])
     ctx.component(losses.CategoricalTDLoss, group="step", provides=["aux/td_error"])
@@ -120,12 +126,33 @@ def register(ctx: PluginContext) -> None:
     ctx.component(BufferSink, group="step_sink")
     ctx.component(EpisodeFileSink, group="step_sink")
     ctx.component(AnchorSampler, group="sampler")
-    for obj in (selectors.Greedy, selectors.EpsilonGreedy, selectors.Uniform, selectors.Sample):
+    ctx.component(ReplayBuffer, group="buffer")
+    for obj in (
+        selectors.Greedy,
+        selectors.EpsilonGreedy,
+        selectors.Uniform,
+        selectors.Sample,
+        selectors.MaskedGreedy,
+        selectors.MaskedEpsilonGreedy,
+        selectors.MaskedUniform,
+        selectors.MaskedSample,
+    ):
         ctx.component(obj, group="action_selector")
-    for obj in (distributions.CategoricalPolicy, distributions.BetaPolicy, distributions.CompositePolicy):
+    for obj in (
+        distributions.CategoricalPolicy,
+        distributions.MaskedCategoricalPolicy,
+        distributions.BetaPolicy,
+        distributions.CompositePolicy,
+    ):
         ctx.component(obj, group="action_distribution")
     for obj in (schedules.Constant, schedules.Linear, schedules.Exponential, schedules.Cosine, schedules.Piecewise):
         ctx.component(obj, group="scalar_schedule")
+    from .runners.checkpoint import Checkpoint
+    from .runtime.logging import MetricsLogger
+    from .runtime.tensorboard import TensorBoardLogger
+
+    for obj in (MetricsLogger, TensorBoardLogger, Checkpoint):
+        ctx.component(obj, group="hook")
     ctx.config_dir("pkg://hollow_knight_rl_plus.conf")
 
 

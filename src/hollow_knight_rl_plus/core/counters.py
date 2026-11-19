@@ -90,9 +90,17 @@ class Counters:
             "updates": dict(self.updates),
             "since_update": dict(self.since_update),
             "next_episode_id": self._next_episode_id,
+            "phase": self.phase,
+            "phase_index": self.phase_index,
+            "phase_start": self._phase_start,
+            "wall_s": self.wall_s,
         }
 
     def load_state_dict(self, sd: dict) -> None:
+        """Everything a resume needs to continue the schedule where it stopped (07 §4), wall time included."""
         self.env_steps, self.episodes = sd["env_steps"], sd["episodes"]
         self.updates, self.since_update = dict(sd["updates"]), dict(sd["since_update"])
         self._next_episode_id = sd["next_episode_id"]
+        self.phase, self.phase_index = sd["phase"], sd["phase_index"]
+        self._phase_start = tuple(sd["phase_start"])  # type: ignore[assignment]
+        self._t0 = time.monotonic() - float(sd["wall_s"])

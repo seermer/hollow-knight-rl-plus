@@ -31,7 +31,7 @@ algo:
   algorithm: {_target_: PipelineAlgorithm}
   programs:
     main:
-      supports: [obs_augmentation]
+      supports: [obs_augmentation, q_learning]
       source: {_target_: BufferSource}
       loop: {_target_: Replay, batch_size: 32}
       stages:

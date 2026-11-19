@@ -73,7 +73,7 @@ Phase templates in `conf/schedule/` (values are per run):
 | `eval` | greedy / eval selector, N episodes, sinks tagged eval | none |
 | `continuous` | always | `continuous` — only valid with `AsyncDriver`; build fails on `SyncDriver` |
 
-Realisation details (SyncDriver, M1): `trigger: episode_end` needs a collect target that ends at an episode end (`episodes`, or `steps` with `finish_episode`), so the env is never parked mid-episode; `trigger: now` learns without collecting and needs `per_trigger`; fractional `ratio × steps` carries over to the next trigger; weights are published once `actor.publish_every` updates have run since the last publish (the `EveryKUpdates` policy). Every phase that collects reports `<phase>/return_mean` and `<phase>/episodes` over all its episodes, so an `eval` phase yields `eval/return_mean`.
+The builder checks what every driver shares: known `trigger` and `collect.mode` names, and `learn.programs` that exist in `algo.programs`; each driver then checks which triggers it can run. Realisation details (SyncDriver, M1): `trigger: episode_end` needs a collect target that ends at an episode end (`episodes`, or `steps` with `finish_episode`), so the env is never parked mid-episode; `trigger: now` learns without collecting and needs `per_trigger`; fractional `ratio × steps` carries over to the next trigger; weights are published once `actor.publish_every` updates have run since the last publish (the `EveryKUpdates` policy). Every phase that collects reports `<phase>/return_mean` and `<phase>/episodes` over all its episodes, so an `eval` phase yields `eval/return_mean`.
 
 A run is a sequence of phases, e.g. `[warmup, episode_boundary(repeat, interleaved with eval every N)]` or `[offline(demo), episode_boundary]`. `Schedule` is itself a protocol, so an adaptive schedule (curriculum across scenarios, eval-triggered changes) can replace the list.
 
@@ -87,20 +87,20 @@ class Driver(Protocol):
 | Driver | Phase | How it realises learn triggers |
 |---|---|---|
 | `SyncDriver` | v1 | Same process and thread. `episode_end`: park the collector (02 §2.2: game paused by the mod, or driven into the scenario's verified park state), run updates within `max_wall_s`, publish weights, then reset. A schedule that learns between episodes on a scenario with `can_park = false` fails to build. `every_k_steps`: with a `realtime` clock, updates must fit inside the tick and overruns are recorded; with a `step_locked` clock (08 §4.4) the game is paused, so there is no tick budget |
-| `AsyncDriver` | M4 | Learner in its own (spawned) process, rebuilt from the run config; buffer sinks replaced by `QueueSink`s that ship records in batches, `WeightSync` by `SharedWeightSync` (shared memory); update counts and metrics come back as reports. A phase may run `ratio × steps` updates (or `per_trigger` per collected chunk; `continuous` without either: as many as it can), the collector waits when the learner is `max_lag_updates` behind, and a phase ends only after its updates are done. Learning never parks the env. On-policy programs (`RolloutSource`) are refused. Chosen with `driver: {_target_: AsyncDriver}` |
+| `AsyncDriver` | M4 | Learner in its own (spawned) process, rebuilt from the run config; buffer sinks replaced by `QueueSink`s that ship records in batches, `WeightSync` by `SharedWeightSync` (shared memory); update counts and metrics come back as reports. A phase may run `ratio × steps` updates (or `per_trigger` per collected chunk; `continuous` without either: as many as it can), the collector waits when the learner is `max_lag_updates` behind, and a phase ends only after its updates are done (an unlimited `continuous` budget ends with the phase). Learning never parks the env. On-policy programs (`RolloutSource`) are refused. Chosen with `driver: {_target_: AsyncDriver}` |
 
 GPU sharing: both drivers expose `learner_device_priority` and a cap on learner GPU time, because the game, capture, actor and learner share one GPU and the PC stays in use (00 §1).
 
 ## 6. Events
 
-Events: `run_start/end`, `phase_start/end`, `episode_start/end`, `episode_invalidated`, `step` (sampled; not every step by default), `update_start/end`, `weights_published`, `eval_end`, `checkpoint`, `env_unhealthy`, `input_failure` (02 §2.1), `mod_recovery` (08 §6), `kill_switch`. The set is open: plugins may emit their own kinds, prefixed with the plugin name.
+Events: `run_start/end`, `run_failed` (the run raised, Ctrl+C included; emitted before the error propagates), `phase_start/end`, `episode_start/end`, `episode_invalidated`, `step` (sampled; not every step by default), `update_start/end`, `weights_published`, `eval_end`, `checkpoint`, `env_unhealthy`, `input_failure` (02 §2.1), `mod_recovery` (08 §6), `kill_switch`. The set is open: plugins may emit their own kinds, prefixed with the plugin name.
 
 ```python
 class EventHook(Protocol):
-    def __call__(self, event: Event, ctx: RunContext) -> None: ...
+    def __call__(self, event: Event) -> None: ...
 ```
 
-Logging, checkpointing, video, evaluation summaries and user hooks are all `EventHook`s configured under `hooks.<name>`. Hooks never mutate learner state; changes to training go through steps or schedules.
+Logging, checkpointing, video, evaluation summaries and user hooks are all `EventHook`s configured under `hooks.<name>` (`run.yaml` defaults: `log` (`MetricsLogger`), `tensorboard`, `checkpoint`, 07 §4). Add one with `+hooks.<name>={_target_: ...}`, remove one with `~hooks.<name>`. A hook's constructor may take `output_dir` (the run directory, None in library use) and `run` (the built run, read-only); the CLI passes both when the config does not set them, and each hook decides what to do without a directory (the logger only prints; the dashboard and checkpoints stay off). Hooks depend only on event kinds and their payloads, never on program or step names. Hooks never mutate learner state; changes to training go through steps or schedules.
 
 ## 7. Evaluation
 
@@ -127,7 +127,7 @@ class Counters(Protocol):                 # shared between collector and learner
 
 class Condition(Protocol):                # Phase.until, LearnSpec gates, _enabled_when_
     def __call__(self, counters: CounterSnapshot, metrics: Mapping[str, float]) -> bool: ...
-# config forms: {env_steps: 1e6} (≥), {updates.main: 5e4}, {since_update.main: 2048}, {wall_s: 3600},
+# config forms: {env_steps: 1e6} (≥), {updates: 5e4} (all programs: what shared configs use), {updates.main: 5e4}, {since_update.main: 2048}, {wall_s: 3600},
 #               {phase.env_steps: N}, {phase.episodes: N} (counted since the current phase started),
 #               {metric: eval/win_rate, gte: 0.8}, {all: [...]}, {any: [...]}, {not: ...}
 

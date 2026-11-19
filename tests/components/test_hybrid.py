@@ -99,7 +99,7 @@ def test_binned_conditional_categorical_scores_one_bin_under_the_chosen_type():
     policy = CompositePolicy(
         {
             "type": CategoricalPolicy("pred/logits", field="type"),
-            "duration_bin": CategoricalPolicy("pred/bins", field="duration_bin", mask_key=None),
+            "duration_bin": CategoricalPolicy("pred/bins", field="duration_bin"),
         },
         conditional={"duration_bin": "type"},
     )

@@ -1,14 +1,25 @@
 """Schedules, selectors, the acting-path validator and the actor."""
 
+from typing import ClassVar
+
 import pytest
 import torch
 from tensordict import TensorDict
 
 from hollow_knight_rl_plus.agent.actor import Actor, LocalWeightSync
 from hollow_knight_rl_plus.agent.schedules import Constant, Cosine, Exponential, Linear, Piecewise
-from hollow_knight_rl_plus.agent.selectors import ActorContext, EpsilonGreedy, Greedy, Uniform
+from hollow_knight_rl_plus.agent.selectors import (
+    ActorContext,
+    EpsilonGreedy,
+    Greedy,
+    MaskedEpsilonGreedy,
+    MaskedGreedy,
+    MaskedUniform,
+    Uniform,
+)
 from hollow_knight_rl_plus.components.prepare import NStepReturn, StackFrames
 from hollow_knight_rl_plus.core.counters import CounterSnapshot
+from hollow_knight_rl_plus.core.learning import Step
 from hollow_knight_rl_plus.core.pipeline import PipelineError, plan_acting
 from hollow_knight_rl_plus.core.specs import Categorical, Composite, Meta, Unbounded
 from hollow_knight_rl_plus.ops.frames import stack_frames
@@ -38,12 +49,12 @@ def ctx(seed=0):
     return ActorContext(counters=snap(), action_spec=ACTION_SPEC, rng=torch.Generator().manual_seed(seed))
 
 
-def test_greedy_respects_mask():
+def test_only_masked_selectors_use_the_mask():
     q = torch.tensor([[1.0, 5.0, 3.0]])
-    td = TensorDict({("pred", "q"): q}, batch_size=[1])
-    assert Greedy()(td, ctx())["action", "index"].item() == 1
-    td.set(("mask", "action"), torch.tensor([[True, False, True]]))
-    assert Greedy()(td, ctx())["action", "index"].item() == 2
+    td = TensorDict({("pred", "q"): q, ("mask", "action"): torch.tensor([[True, False, True]])}, batch_size=[1])
+    assert Greedy()(td, ctx())["action", "index"].item() == 1  # as in Rainbow: the mask is ignored
+    assert MaskedGreedy()(td, ctx())["action", "index"].item() == 2
+    assert ("mask", "action") in MaskedGreedy().requires and not Greedy().optional
 
 
 def test_epsilon_greedy_and_uniform():
@@ -56,9 +67,10 @@ def test_epsilon_greedy_and_uniform():
     )
     assert (EpsilonGreedy(0.0)(td, ctx())["action", "index"] == 1).all()
     out = EpsilonGreedy(1.0)(td, ctx())
-    assert set(out["action", "index"].tolist()) == {0, 1} and (out["behavior", "epsilon"] == 1.0).all()
-    assert set(Uniform()(td, ctx())["action", "index"].tolist()) == {0, 1}
-    assert Greedy().compatible(ACTION_SPEC) and not Greedy("pred/q", "action/other").compatible(ACTION_SPEC)
+    assert set(out["action", "index"].tolist()) == {0, 1, 2} and (out["behavior", "epsilon"] == 1.0).all()
+    assert set(MaskedEpsilonGreedy(1.0)(td, ctx())["action", "index"].tolist()) == {0, 1}
+    assert set(Uniform()(td, ctx())["action", "index"].tolist()) == {0, 1, 2}
+    assert set(MaskedUniform()(td, ctx())["action", "index"].tolist()) == {0, 1}
 
 
 def test_plan_acting_sizes_history_and_rejects_privileged_reads():
@@ -211,3 +223,85 @@ def test_privileged_meta_is_respected_for_selector_inputs():
     spec = RECORD.set("mask/action", Unbounded((A,), torch.bool, meta=Meta(privileged=True)))
     with pytest.raises(PipelineError, match="mask/action"):
         plan_acting(spec, {}, model, model.acting, (("pred", "q"), ("mask", "action")))
+
+
+class CopyPixels(Step):
+    """Acting step 1 of a chain: writes ``aux/pixels`` (not in records)."""
+
+    requires: ClassVar = {("obs", "pixels"): None}
+    provides = (("aux", "pixels"),)
+
+    def describe(self, available, model):
+        return Composite().set(("aux", "pixels"), available["obs/pixels"])
+
+    def __call__(self, batch, ctx):
+        batch.set(("aux", "pixels"), batch.get(("obs", "pixels")).clone())
+        return batch
+
+
+class CopyAgain(Step):
+    """Acting step 2: reads what step 1 made."""
+
+    requires: ClassVar = {("aux", "pixels"): None}
+    provides = (("aux", "again"),)
+
+    def describe(self, available, model):
+        return Composite().set(("aux", "again"), available["aux/pixels"])
+
+    def __call__(self, batch, ctx):
+        batch.set(("aux", "again"), batch.get(("aux", "pixels")))
+        return batch
+
+
+class ReadsAux(Greedy):
+    requires = (("pred", "q"), ("aux", "again"))
+
+
+def test_a_selector_may_read_what_acting_steps_derive():
+    model = make_model()
+    selector = ReadsAux()
+    steps = {"frames": StackFrames(3), "copy": CopyPixels(), "again": CopyAgain()}
+    plan = plan_acting(RECORD, steps, model, model.acting, selector.requires)
+    actor = Actor(model, plan, Greedy(), ACTION_SPEC)
+    actor.set_selector(selector)  # aux/again is made each decision, not read from the history
+    assert plan.history == 3
+
+
+def test_a_chain_of_acting_steps_reads_only_record_keys_from_records():
+    model = make_model()
+    plan = plan_acting(RECORD, {"copy": CopyPixels(), "again": CopyAgain()}, model, model.acting, (("pred", "q"),))
+    assert ("aux", "pixels") not in plan.record_inputs and ("obs", "pixels") in plan.record_inputs
+    actor = Actor(model, plan, Greedy(), ACTION_SPEC)
+    ep = synthetic_episode(1, 3, torch.Generator().manual_seed(0))
+    for t in range(3):
+        assert actor.act(ep[t : t + 1], snap())["action", "index"].shape == (1,)
+
+
+class WritesAux(Step):
+    """Declares the whole ``aux`` subtree; writes ``aux/q``."""
+
+    requires: ClassVar = {("obs", "pixels"): None}
+    provides = (("aux",),)
+
+    def describe(self, available, model):
+        return Composite().set(("aux", "q"), Unbounded((A,)))
+
+    def __call__(self, batch, ctx):
+        batch.set(("aux", "q"), torch.zeros(*batch.batch_size, A))
+        return batch
+
+
+class ReadsAuxQ(Greedy):
+    def __init__(self):
+        super().__init__(q_key="aux/q")
+
+
+def test_a_selector_may_read_a_key_nested_below_what_a_step_declares():
+    model = make_model()
+    selector = ReadsAuxQ()
+    plan = plan_acting(RECORD, {"aux": WritesAux()}, model, model.acting, selector.requires)
+    assert ("aux", "q") not in plan.record_inputs
+    actor = Actor(model, plan, selector, ACTION_SPEC)
+    actor.set_selector(selector)
+    ep = synthetic_episode(1, 2, torch.Generator().manual_seed(0))
+    assert actor.act(ep[0:1], snap())["action", "index"].shape == (1,)

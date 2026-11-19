@@ -56,7 +56,7 @@ def test_behaviour_cloning_imitates_recorded_play(tmp_path):
         "schedule=offline_tiny",
         f"dataset.roots=['{root}']",
         "dataset.tags=[demo]",
-        "schedule.phases.0.until={updates.main:300}",
+        "schedule.phases.0.until={updates:300}",
         "schedule.phases.0.learn.per_trigger=100",
         "schedule.phases.1.until={phase.episodes:5}",
     )

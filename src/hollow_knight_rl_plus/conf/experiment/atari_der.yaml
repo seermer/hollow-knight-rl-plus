@@ -8,6 +8,7 @@
 # M1's atari_sanity was a looser sanity check (sticky actions, Nature torso, NoisyNet 0.5, no life loss).
 # hkrl train +experiment=atari_der env.game=KungFuMaster
 defaults:
+  - override /algo: rainbow     # patches algo.programs.main below
   - override /env: atari
   - override /schedule: atari100k
 

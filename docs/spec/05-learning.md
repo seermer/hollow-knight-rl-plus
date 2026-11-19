@@ -57,7 +57,7 @@ class Step:                             # base class in core/learning.py
 
 - `describe` returns the specs of everything in `provides`, given the specs available before the step. It is called once while the program is built, and it may record what it derives there: `CategoricalTarget` reads the C51 support from the head's output spec, so the support is configured once, on the head.
 - `reach_of` may derive a margin from specs instead of from config. `NStepReturn` declares `bootstrap/offset` as `Bounded(0, n)`, and `CategoricalTarget` reads observations up to that bound ahead. So `n` is set once, on `NStepReturn`.
-- `optional` inputs exist only in some envs or runs. A present optional key is validated exactly like a requirement (constraint, window margins, privilege, ordering); an absent one is skipped, and the step must work without it. `StackFrames` and `NStepReturn` read `time/stale` this way, `CategoricalTarget` reads `mask/action` at the bootstrap record so its greedy action is legal.
+- `optional` inputs exist only in some envs or runs. A present optional key is validated exactly like a requirement (constraint, window margins, privilege, ordering); an absent one is skipped, and the step must work without it. `StackFrames` and `NStepReturn` read `time/stale` this way. Masks are not optional inputs: a part that uses `mask/action` says so in its name and requires it (`CategoricalTarget` with `next_action: {_target_: MaskedArgmax}` reads it at the bootstrap record; the default `Argmax` ignores it, as in Rainbow).
 - `bind(model)` lets a step whose keys depend on the model set them before stages are ordered. `Forward` takes its `requires` and `provides` from the modules' `in_keys` and `out_keys`.
 - `ModelInfo` is what the builder passes to these hooks: `io(names)` (the external inputs and the outputs of a module sequence) and `describe(names, available)`. The latter is a dry run at batch size 1 that also materialises lazy layers, which is why optimizers and target copies are created only after every program is built.
 
@@ -93,7 +93,7 @@ class LearnerContext:
     source: DataSource                    # this program's source; priority feedback goes through it
     layout: WindowLayout                  # past, trained (L), future; trained_slice
     program: str
-    rng: torch.Generator
+    rng: torch.Generator                  # the program's, one for the whole run (seeded from run.seed; checkpointed)
     scratch: dict                         # per-update scratch space, cleared each update
     scalars: TensorDict                   # unbatched: loss/* and metric/* of this update
     device: torch.device
@@ -162,10 +162,14 @@ class Algorithm(Protocol):
     def build(self, model: Model, sources: dict[str, DataSource], counters: Counters) -> None: ...   # validation happens here
     def update(self, budget: UpdateBudget) -> UpdateReport: ...
     def acting_modules(self) -> Sequence[str]: ...
-    def state_dict(self) -> dict: ...; def load_state_dict(self, sd: dict) -> None: ...
+    def acting_steps(self) -> dict[str, Step]: ...; def acting_step_states(self) -> dict[str, dict]: ...
+    def on_policy_programs(self) -> list[str]: ...   # learn only from the current policy's records (the AsyncDriver refuses them)
+    def describe(self) -> list[str]: ...             # what `hkrl check` prints of the learning side
+    def state_dict(self) -> dict: ...; def load_state_dict(self, sd: dict) -> None: ...   # all a resume needs, its random generators included
+    def after_load(self) -> None: ...                # a checkpoint is loaded: drop what cannot continue (an on-policy rollout in progress)
 ```
 
-`PipelineAlgorithm` implements it from `programs`. A hand-written subclass may override `update()` entirely and still use the model, sources, steps, schedules, logging and checkpointing.
+Runners, checkpoints and the CLI use only this protocol. `PipelineAlgorithm` implements it from `programs`. A hand-written subclass may override `update()` entirely and still use the model, sources, steps, schedules, logging and checkpointing.
 
 ## 6. Presets
 
@@ -175,7 +179,7 @@ A preset is a YAML in `conf/algo/` setting `model`, `programs`, `actor` (selecto
 # conf/algo/rainbow.yaml
 programs:
   main:
-    supports: [obs_augmentation]
+    supports: [obs_augmentation, q_learning]
     source: {_target_: BufferSource, sampler: prioritized_slice}
     loop:   {_target_: Replay}
     stages:
@@ -251,21 +255,22 @@ A trick is a config file in `conf/trick/<name>.yaml` (package header `trick.<nam
 # @package trick.drq
 patches:
   - at: "algo.programs.*.stages.prepare"
-    set: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _after_: [frames]}}
+    merge: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _order_: 100}}
     when: {source_has_key: obs/pixels, program_supports: obs_augmentation}
 ```
 
-`program_supports` reads the program's declared `supports` list (§7.1). Standard PPO does not declare `obs_augmentation`, so this patch skips it, and `hkrl check` reports the skip.
+`program_supports` reads the program's declared `supports` list (§7.1). Standard PPO does not declare `obs_augmentation`, so this patch skips it; a trick that applies to no program at all is a build error (09 §5). Tricks depend only on stages, keys and `supports` tags, never on a preset's own program or step names (09 §5).
 
 ```yaml
 # @package trick.spr
 patches:
   - at: "model.modules"
     merge: {spr_transition: {...}, spr_projector: {...}}
-  - at: "algo.programs.main.stages"
+  - at: "algo.programs.*.stages"
     merge:
       forward: {spr_rollout: {_target_: SPRRollout, horizon: 5}}
       losses:  {spr: {_target_: SPRLoss}}
+    when: {program_supports: spr}
 ```
 
 Applied as `hkrl train algo=rainbow +trick=[drq,spr]`; `hkrl check` shows the patched pipeline without running it.

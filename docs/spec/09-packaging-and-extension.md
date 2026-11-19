@@ -167,13 +167,14 @@ The registry is keyed by `(group, name)`, so `spec/Categorical` and `action_dist
 
 | Command | Purpose |
 |---|---|
-| `hkrl train` | Build and run a schedule |
-| `hkrl eval` | Evaluation phases only, from a checkpoint |
+| `hkrl train` | Build and run a schedule; freezes the composed config as `<run dir>/config.yaml` and checkpoints the run (07 §4) |
+| `hkrl resume <run dir>` | Continue a run from its newest checkpoint with its frozen config (07 §4) |
+| `hkrl eval <run dir> [checkpoint]` | Evaluation phases only, from a checkpoint, without learning |
 | `hkrl record` | Demo recorder (03 §6) |
-| `hkrl probe` | M0 feasibility probes (02 §3.4, 08 §7) |
-| `hkrl dataset` | Build, filter, materialise or export datasets |
 | `hkrl check` | Compose and validate a config without running anything: key graph, specs, privilege, capabilities, resolved stage order. The fastest way to test a new trick |
-| `hkrl list` | List registered components, groups, presets and tricks (with what each provides/requires) |
+| `hkrl list` | List registered components by group (with the keys each provides), and the presets and tricks of every config group |
+
+`resume` and `eval` take a run directory, not overrides. The M0 feasibility probes stay scripts (`scripts/`, needed only when setting up a machine or a game version); a `dataset` command is deferred until there is a need (datasets load through config today).
 
 All commands also work as library calls (see above).
 
@@ -186,7 +187,7 @@ Hydra's `@package _global_` merges work for tricks that touch fixed paths, but t
 # conf/trick/drq.yaml
 patches:
   - at: "algo.programs.*.stages.prepare"    # glob over config paths
-    set: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _after_: [frames]}}
+    merge: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _order_: 100}}
     when: {source_has_key: obs/pixels, program_supports: obs_augmentation}
                                            # per matched program: skips latent imagination programs and standard PPO
 conflicts: [svea]                           # optional; build fails if both are enabled
@@ -198,7 +199,7 @@ Each trick file starts with `# @package trick.<name>`, using its own file name. 
 |---|---|
 | `at` | Config path; `*` matches one level, `**` any depth |
 | `set` / `merge` / `delete` | Replace, deep-merge, or remove at the matched paths |
-| `when` | Conditions: `source_has_key` (key present in the spec of the data source of the program containing the matched path; for matches outside a program, false), `env_has_key` (key present in the env's record spec), `program_supports` (the matched program declares a capability in `supports`, 05 §7.1), `slot_present`, `tag`, `trick_enabled`. Each condition is evaluated per matched path, so one glob can apply to some programs and skip others |
+| `when` | Conditions: `source_has_key` (key present in the spec of the data source of the program containing the matched path; for matches outside a program, false), `env_has_key` (key present in the env's record spec), `program_supports` (the matched program declares a capability in `supports`, 05 §7.1), `slot_present` (a full config path, for conditions outside programs), `tag`, `trick_enabled`. Each condition is evaluated per matched path, so one glob can apply to some programs and skip others |
 | `requires` / `conflicts` | Other tricks or plugins that must / must not be enabled |
 | `fn` | Optional `my_pkg.tricks:apply`: a Python function that edits the config, for patches no declarative form can express. It receives the config, the env record spec and the source spec of every program |
 
@@ -206,6 +207,9 @@ Each trick file starts with `# @package trick.<name>`, using its own file name. 
 - Tricks are enabled with `+trick=[drq,spr]`; the builder applies them in the order of the keys under `trick` (the selection order) and records every applied patch in the run metadata and in `hkrl check` output.
 - Patches are applied in two passes so that key conditions can be answered without constructing anything (07 §2). Pass 1 applies patches under the schema-defining paths `env.*`, `algo.programs.*.source` and the selectors (`actor.selector`, `schedule.phases.*.collect.selector`, whose `behavior/*` keys are part of the record spec), with config conditions only (`source_has_key` or `env_has_key` there is a build error). A pure schema pass then describes the env record spec and each source's spec from config (`describe`, 07 §2). Pass 2 applies all other patches with every condition available; pass-2 patches may not change schema-defining paths, so conditions never need re-evaluation.
 - `run.*` cannot be patched: seeds and tags are read before any patch applies.
+- **A trick depends only on contracts** (decided 2026-11-18): stage names, key names and specs, and the `supports` tags programs declare. Never on names a preset author chose (a program called `main`, a step called `q`, `target` or `frames`): those differ between presets and change over time, and a trick keyed on them breaks silently. A wildcard matches only paths that exist, so a path is itself a condition (`algo.programs.*.stages.after.target` finds only programs with that slot), and a trick that must run after a stage's other modifiers of a key uses a higher `_order_` than theirs (default 0) instead of naming them. A change that needs a preset's own step names is a part swap in that preset (e.g. soft target updates: `after.target: {_target_: TargetUpdate, every: 1, tau: 0.005}`), not a trick. The same rule holds for shared configs: a shared schedule counts `{updates: N}` (all programs), not `updates.main`; an experiment that patches a program by name pins its algorithm in its defaults.
+- **A trick that changes nothing is an error**: after both passes, an enabled trick none of whose patches applied fails the build (a typo, or no program it suits). Each patch that matched nothing is logged as a warning (it may be intended: one trick can cover several kinds of program). A consequence: a trick gated only by `tag` or `env_has_key` fails whenever its condition is false, so it cannot be left enabled in a shared experiment for runs it does not suit; enable it per run instead.
+- **Program copies are written out first.** A value under `algo.programs` that only references another part of it (`stages: ${algo.programs.main.stages}`) is replaced by a copy before pass 1, so tricks see the copied program's steps.
 - A trick may still be plain Hydra YAML when it only needs fixed paths; both forms compose.
 
 ## 6. Ordering inside a stage
@@ -215,7 +219,7 @@ Integer `_order_` values (05 §2) do not compose: two independent tricks cannot 
 1. **Roles per key.** For each key, a step is a *creator* (provides it without requiring it), a *modifier* (requires and provides it, i.e. rewrites it in place, like `ToFloat` or `RandomShift` on `obs/pixels`), or a *reader* (requires it only). A key that exists in the source counts as created by the source.
 2. **Data dependencies**: creators of a key run before its modifiers, and modifiers before its readers. Modifiers are never ordered relative to each other by data dependencies, so in-place chains cannot form cycles.
 3. **Explicit constraints**: `_after_: [names]` and `_before_: [names]` on a stage entry. Two modifiers of the same key must be ordered by these (or by `_order_`); if neither is given, the build fails with an "ambiguous order of modifiers of `<key>`" error naming both, rather than falling back silently.
-4. **`_order_`**: optional integer tie-breaker; then name, but only between steps with no shared keys.
+4. **`_order_`**: optional integer tie-breaker; then name, but only between steps with no shared keys. Preset steps keep the default 0, so a reusable part that must run after them uses a higher value (DrQ's augmentation: 100) instead of `_after_` with their names, which a trick must not depend on (§5). Two such parts with the same value still fail as ambiguous.
 
 Per-writer leaves are not shared keys: steps that each write their own leaf under a namespace meant for it (e.g. `mask/loss/<step>`, `metric/<step>/…`, `loss/<name>`) are neither creators nor modifiers of each other's leaves, so they need no mutual order.
 

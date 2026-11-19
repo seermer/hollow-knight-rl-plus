@@ -6,7 +6,14 @@ import pytest
 
 from hollow_knight_rl_plus import plugins
 from hollow_knight_rl_plus.cli import compose
-from hollow_knight_rl_plus.core.patches import PatchContext, PatchError, apply_tricks, matches
+from hollow_knight_rl_plus.core.patches import (
+    PatchContext,
+    PatchError,
+    apply_tricks,
+    check_applied,
+    expand_program_copies,
+    matches,
+)
 from hollow_knight_rl_plus.core.pipeline import PipelineError
 from hollow_knight_rl_plus.core.registry import Entry, Registry, RegistryError
 from hollow_knight_rl_plus.core.specs import Composite, Unbounded
@@ -168,10 +175,37 @@ def test_head_action_count_mismatch_is_caught():
         build("model.modules.q_head.num_actions=5")
 
 
-def test_trick_skipped_when_program_does_not_support_it():
-    b = build("+trick=[drq]", "algo.programs.main.supports=[]")
-    assert b.patches == []
-    assert "augment" not in [s.name for s in b.algorithm.runners["main"].plan.stages["prepare"]]
+def test_a_trick_that_changes_nothing_is_an_error():
+    """09 §5: the program does not declare obs_augmentation, so DrQ has nowhere to go."""
+    with pytest.raises(PatchError, match="'drq' changed nothing"):
+        build("+trick=[drq]", "algo.programs.main.supports=[]")
+
+
+def test_a_patch_that_matches_nothing_is_a_warning(caplog):
+    cfg = {"algo": {"programs": {"main": {"stages": {"after": {}}}}}}
+    trick = {
+        "t": {
+            "patches": [
+                {"at": "algo.programs.*.stages.after", "merge": {"x": {}}},
+                {"at": "algo.programs.*.stages.targets", "merge": {"y": {}}},  # no program has targets
+            ]
+        }
+    }
+    applied = apply_tricks(cfg, trick, PatchContext(tricks=["t"]), pass_no=1)
+    applied += apply_tricks(cfg, trick, PatchContext(tricks=["t"]), pass_no=2)
+    assert check_applied(trick, applied) == ["trick 't' patch 1 (at 'algo.programs.*.stages.targets') matched nothing"]
+
+
+def test_tricks_see_programs_written_as_copies():
+    """A program copied with ${algo.programs.main.stages} is written out before tricks run."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.to_container(compose([*SMALL, "+experiment=offline_to_online", "dataset.roots=[x]"]), resolve=False)
+    assert cfg["algo"]["programs"]["pretrain"]["stages"] == "${algo.programs.main.stages}"
+    expand_program_copies(cfg)
+    trick = {"t": {"patches": [{"at": "algo.programs.*.stages.prepare", "merge": {"x": {}}}]}}
+    applied = apply_tricks(cfg, trick, PatchContext(tricks=["t"]), pass_no=2)
+    assert {a.path for a in applied} == {"algo.programs.main.stages.prepare", "algo.programs.pretrain.stages.prepare"}
 
 
 #: Each preset with a schedule it can run (on-policy presets have no random warm-up) and the tricks it supports.
@@ -182,11 +216,15 @@ PRESETS = {"rainbow": ("tiny", set(TRICKS)), "ppo": ("tiny_onpolicy", set())}
 @pytest.mark.parametrize("tricks", [[], *[[t] for t in TRICKS], TRICKS], ids=lambda t: "+".join(t) or "base")
 def test_preset_trick_matrix_runs_on_mock(algo, tricks):
     """M1 exit criterion: the preset × trick matrix builds and runs a few updates on MockEnv. A trick that does
-    not apply to a preset (e.g. augmentation on PPO, target updates without target networks) is skipped."""
+    not apply to a preset (e.g. augmentation on PPO) is refused: it would change nothing (09 §5)."""
     schedule, supported = PRESETS[algo]
     overrides = [f"algo={algo}", f"schedule={schedule}"] + ([f"+trick=[{','.join(tricks)}]"] if tricks else [])
+    if not set(tricks) <= supported:
+        with pytest.raises(PatchError, match="changed nothing"):
+            build(*overrides)
+        return
     b = build(*overrides)
-    assert {p.trick for p in b.patches} == set(tricks) & supported
+    assert {p.trick for p in b.patches} == set(tricks)
     report = b.runner.run(b.schedule)
     assert b.runner.counters.updates["main"] >= 2
     assert "eval/return_mean" in report.metrics

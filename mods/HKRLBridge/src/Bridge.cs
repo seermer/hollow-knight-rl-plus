@@ -20,7 +20,7 @@ namespace HKRLBridge
     /// </summary>
     internal static class Bridge
     {
-        internal const string ProtocolVersion = "0.2.0";
+        internal const string ProtocolVersion = "0.3.0";
         internal static readonly string[] AvailableRoles = { "background", "input", "signals", "time", "reset" };
 
         internal static readonly Server Server = new Server();
@@ -147,12 +147,19 @@ namespace HKRLBridge
 
         // ---- handshake, recovery ----------------------------------------------------------------------
 
+        /// <summary>The part of a version that must match: the major, or major.minor while the major is 0.</summary>
+        private static string Compat(string v)
+        {
+            var p = v.Split('.');
+            return p[0] == "0" && p.Length > 1 ? p[0] + "." + p[1] : p[0];
+        }
+
         private static void Hello(JObject m)
         {
             string theirs = (string)m["protocol"] ?? "0.0.0";
-            if (theirs.Split('.')[0] != ProtocolVersion.Split('.')[0])
+            if (Compat(theirs) != Compat(ProtocolVersion))
             {
-                Error(m, $"protocol major mismatch: mod {ProtocolVersion}, client {theirs}");
+                Error(m, $"protocol mismatch: mod {ProtocolVersion}, client {theirs}");
                 return;
             }
             var wanted = (m["roles"] as JArray)?.Select(r => (string)r).ToList() ?? new List<string>();
@@ -164,6 +171,9 @@ namespace HKRLBridge
             }
             Opt = Options.From(m["options"] as JObject);
             SetRoles(wanted);
+            JObject share = null;
+            try { share = FrameShare.Configure((m["options"] as JObject)?["frame_share"] as JObject, Server.Port); }
+            catch (Exception e) { Error(m, $"frame_share: {e.Message}"); return; }
             _disconnectedAt = -1;
             _recovering = false;
             Reply(m, new JObject
@@ -181,6 +191,7 @@ namespace HKRLBridge
                 ["frame_marker"] = Opt.FrameMarker
                     ? new JObject { ["cell"] = FrameMarker.Cell, ["bits"] = FrameMarker.Bits }
                     : null,
+                ["frame_share"] = share,
             });
             Plugin.Log.LogInfo($"hello: roles [{string.Join(", ", Roles)}]");
         }

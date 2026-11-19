@@ -54,11 +54,11 @@ def acting(step):
     return step
 
 
-def rainbow_stages(n: int = 3, k: int = 4):
+def rainbow_stages(n: int = 3, k: int = 4, next_action=None):
     return {
         "prepare": {"frames": acting(StackFrames(k=k)), "nstep": NStepReturn(n=n, gamma=0.5)},  # returns <= 2
         "forward": {"online": Forward(["encoder", "q_head"])},
-        "targets": {"q": CategoricalTarget(double=True)},
+        "targets": {"q": CategoricalTarget(double=True, next_action=next_action)},
         "losses": {"td": CategoricalTDLoss()},
         "after": {"priority": UpdatePriorities(), "target": TargetUpdate(every=50), "noise": ResetNoise()},
     }
@@ -89,14 +89,14 @@ def adapter(**kw) -> GymAdapter:
     return GymAdapter(lambda: MockEnv(**kw), seed=0)
 
 
-def build_rainbow(env: GymAdapter, capacity=5000, seed=0, selectors=()):
+def build_rainbow(env: GymAdapter, capacity=5000, seed=0, selectors=(), next_action=None):
     torch.manual_seed(seed)
     counters = Counters()
     spec = record_spec(env.record_spec, env.action_spec, selectors)
     buffer = ReplayBuffer(spec, capacity, sampler=AnchorSampler(prioritized=True), seed=seed)
     program = Program(
         source=BufferSource(buffer),
-        stages=rainbow_stages(),
+        stages=rainbow_stages(next_action=next_action),
         optimize=SingleOptimizer(adam(lr=1e-3), grad_transforms={"clip": ClipNorm(10.0)}),
         loop=Replay(batch_size=32),
     )

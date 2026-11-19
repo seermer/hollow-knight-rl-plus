@@ -1,7 +1,7 @@
 # Offline learning: updates from the program's data source only (no collection), then 10 evaluation episodes.
 phases:
   - name: offline
-    until: {updates.main: 100000}
+    until: {updates: 100000}
     learn: {trigger: now, per_trigger: 1000}
   - name: eval
     until: {phase.episodes: 10}

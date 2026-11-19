@@ -20,8 +20,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Self
 
-PROTOCOL_VERSION = "0.2.0"
+PROTOCOL_VERSION = "0.3.0"
 MAX_MESSAGE_BYTES = 16 << 20
+MAX_UNCLAIMED = 4096  # replies kept for later claiming; older ones are dropped
 
 Message = dict[str, Any]
 
@@ -84,7 +85,8 @@ class ModConnection:
         self._sock: socket.socket | None = None
         self._ids = itertools.count(1)
         self._send_lock = threading.Lock()
-        self._replies: dict[int, Message] = {}
+        self._replies: dict[int, Message] = {}  # unclaimed replies; the oldest go past MAX_UNCLAIMED
+        self._unwanted: set[int] = set()  # ids whose reply nobody will claim (fire-and-forget, timed out)
         self._reply_cv = threading.Condition()
         self._streams: dict[str, Stream] = {}
         self._last_rx = 0.0
@@ -147,12 +149,16 @@ class ModConnection:
 
     # ---- messaging ----------------------------------------------------------------------------------
 
-    def send(self, msg: Message) -> int:
-        """Fire-and-forget; returns the message id (replies, if any, can be awaited with ``reply``)."""
+    def send(self, msg: Message, expect_reply: bool = True) -> int:
+        """Fire-and-forget; returns the message id (replies, if any, can be awaited with ``reply``). With
+        ``expect_reply`` false a reply is dropped when it arrives."""
         if self._sock is None:
             raise ModError("not connected")
         msg = dict(msg)
         msg.setdefault("id", next(self._ids))
+        if not expect_reply:
+            with self._reply_cv:
+                self._unwanted.add(msg["id"])
         body = json.dumps(msg, separators=(",", ":")).encode()
         try:
             with self._send_lock:
@@ -165,6 +171,7 @@ class ModConnection:
     def reply(self, msg_id: int, timeout: float = 5.0) -> Message:
         with self._reply_cv:
             if not self._reply_cv.wait_for(lambda: msg_id in self._replies or self._error is not None, timeout):
+                self._unwanted.add(msg_id)  # a late reply is dropped
                 raise ModError(f"no reply to message {msg_id} within {timeout}s")
             if msg_id not in self._replies:
                 raise ModError(self._error or "connection lost")
@@ -217,8 +224,13 @@ class ModConnection:
                     continue
                 if "re" in msg and msg["re"] is not None:
                     with self._reply_cv:
-                        self._replies[msg["re"]] = msg
-                        self._reply_cv.notify_all()
+                        if msg["re"] in self._unwanted:
+                            self._unwanted.discard(msg["re"])
+                        else:
+                            self._replies[msg["re"]] = msg
+                            while len(self._replies) > MAX_UNCLAIMED:  # never claimed (e.g. receipts not awaited)
+                                del self._replies[next(iter(self._replies))]
+                            self._reply_cv.notify_all()
                 stream = self._streams.get(msg.get("type", ""))
                 if stream is not None:
                     stream.put(msg)

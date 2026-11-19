@@ -4,7 +4,8 @@
 
 Runs step-locked steps in phases: normal (behind other windows), minimised (without activating anything),
 restored. Per phase: steps, faults, how many steps got a new captured frame showing the exact stepped frame,
-and capture frames delivered.
+and capture frames delivered. Then resets while minimised: with mod frames the window is not restored for a
+reset, so each reset must succeed and leave the window minimised.
 """
 
 from __future__ import annotations
@@ -47,6 +48,36 @@ def run_phase(env, n, rng):
     }
 
 
+def run_resets(env, episodes, rng, max_steps=3000):
+    """Full episodes (reset, then play until the fight ends: death, win or the step limit) with the window
+    minimised; ``ends`` counts how each ended."""
+    out = {"episodes": episodes, "reset_failures0": env.stats["reset_failures"], "faults": 0, "steps": 0}
+    still_iconic, reset_s = 0, []
+    for _ in range(episodes):
+        t0 = time.perf_counter()
+        env.reset()
+        reset_s.append(round(time.perf_counter() - t0, 2))
+        still_iconic += int(bool(ctypes.windll.user32.IsIconic(env.hwnd)))
+        for _ in range(max_steps):
+            a = int(torch.randint(env.action_spec["index"].n, (1,), generator=rng))
+            rec = env.step(TensorDict({("action", "index"): torch.tensor([a])}, batch_size=[1]))
+            out["steps"] += 1
+            if not env.health().ok:
+                out["faults"] += 1
+                print("  fault:", env.health().reason, flush=True)
+                break
+            if rec["terminated"].any() or rec["truncated"].any():
+                end = "death" if bool(rec["events", "hero_died"].any()) else "other"
+                out.setdefault("ends", {}).setdefault(end, 0)
+                out["ends"][end] += 1
+                break
+    env.reset()  # the next phase starts on a live fight, not on the episode that just ended
+    out["reset_failures"] = env.stats["reset_failures"] - out.pop("reset_failures0")
+    out["reset_s"] = reset_s
+    out["minimised_after_reset"] = still_iconic
+    return out
+
+
 def main():
     env = make_env(["env=hk"])
     env.open()
@@ -58,6 +89,7 @@ def main():
         ctypes.windll.user32.ShowWindow(env.hwnd, SW_SHOWMINNOACTIVE)
         time.sleep(0.5)
         out["minimised"] = run_phase(env, 150, rng)
+        out["minimised_resets"] = run_resets(env, 3, rng)
         env._restore_window()
         time.sleep(0.5)
         out["restored"] = run_phase(env, 150, rng)

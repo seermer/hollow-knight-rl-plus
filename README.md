@@ -19,7 +19,7 @@ uv sync                          # add --extra hk --extra tb for Hollow Knight a
 ## Commands
 
 ```bash
-uv run hkrl list                                   # registered components by group
+uv run hkrl list                                   # registered components by group, presets and tricks
 uv run hkrl check                                  # compose, patch and validate; prints the resolved pipeline
 uv run hkrl train                                  # Rainbow on the mock env (minutes)
 uv run hkrl train +trick=[drq]                     # with a trick
@@ -32,11 +32,16 @@ uv run hkrl train algo=bc schedule=offline dataset.roots=[outputs/<run>]   # beh
 uv run hkrl record +experiment=hk_hornet           # record your own play as demonstrations (game window comes to front)
 uv run hkrl train env=mock_hybrid algo=ppo_hybrid schedule=tiny_onpolicy   # hybrid actions: a type and a duration
 uv run hkrl train algo=dreamer env.size=36 "model.modules.wm_decoder.shape=[1,36,36]"   # world model, learning in imagination
-uv run hkrl train driver._target_=AsyncDriver      # the learner in its own process, learning while the env runs
+uv run hkrl train driver._target_=AsyncDriver "~hooks.checkpoint"   # learner in its own process (no checkpoints)
+uv run hkrl resume outputs/<date>/<time>           # continue a stopped run from its newest checkpoint
+uv run hkrl eval outputs/<date>/<time>             # play the evaluation phases with its newest checkpoint
 ```
 
-Any config value can be overridden on the command line (Hydra syntax). Runs write `metrics.csv`,
-`resolved.yaml` and `result.json` to their output directory (`outputs/<date>/<time>/`).
+Any config value can be overridden on the command line (Hydra syntax). Runs write `config.yaml` (the frozen
+config `resume` and `eval` read; edit it by hand only for a deliberate fix), `checkpoints/` (every 1000 learner
+updates, at the end and when the run stops on an error or Ctrl+C; the newest 3, the newest with the replay),
+`metrics.csv`, `resolved.yaml` and `result.json` to their output directory (`outputs/<date>/<time>/`). Event
+hooks (logging, dashboard, checkpoints, your own) are config: `+hooks.<name>={_target_: ...}`, `~hooks.<name>`.
 
 ## Watching a run
 
@@ -47,13 +52,16 @@ Any config value can be overridden on the command line (Hydra syntax). Runs writ
   (loss, gradient norm).
 - **Terminal:** a progress line every 30 s. **Files:** `metrics.csv` (every value), `episodes/epNNNNNNNN/`
   (per episode: `obs-pixels.mkv`, what the agent saw as a lossless video any player opens; `records/`, what it did and got; `meta.json`), `result.json` at the end with the acceptance table.
-- **Stopping:** Ctrl+C in the run's terminal closes the game and restores its settings.
+- **Stopping:** Ctrl+C in the run's terminal saves a checkpoint, closes the game and restores its settings;
+  `hkrl resume <run dir>` continues later.
 
 While a Hollow Knight run trains, use the PC normally. The game window opens in front when it starts; move it back
 with Alt+Tab. After that it sits behind other windows and keyboard
 or mouse input never reaches it. Watching it in focus is fine; training then runs at about normal game speed
-(the display caps it) instead of about 3x. Do not minimise it: capture stops, the current episode is dropped as
-invalid, and the next reset restores the window. Keep the PC from sleeping.
+(the display caps it) instead of about 3x. Minimising it is fine, for the whole run: the helper mod hands frames to
+Python directly, so play and resets go on and the window stays minimised. With screen capture
+(`env/frames=wgc`) minimising stops capture, drops the current episode as invalid, and the next
+reset restores the window. Keep the PC from sleeping.
 
 ## How a run is put together
 
@@ -62,7 +70,7 @@ invalid, and the next reset restores the window. Keep the PC from sleeping.
 | `env` | `mock`, `mock_hybrid`, `atari`, `hk` (Hollow Knight; the fight comes from `scenario`) |
 | `algo` | method presets: model, buffer, actor, programs of steps (`rainbow`, `rainbow_rnn`, `ppo`, `ppo_hybrid`, `bc`, `dreamer`) |
 | `schedule` | phases: warm-up, training with a replay ratio, evaluation (`smoke`, `tiny`, `atari100k`) |
-| `trick` | patches over presets (`drq`, `polyak`), enabled with `+trick=[a,b]` |
+| `trick` | patches over presets (`drq`, `cql`), enabled with `+trick=[a,b]` |
 | `experiment` | bundles of the above (`atari_sanity`) |
 | `driver` | `SyncDriver` (default: collect and learn in turn) or `AsyncDriver` (learner process) |
 
@@ -84,9 +92,14 @@ the config path and the missing key.
 # @package trick.drq
 patches:
   - at: "algo.programs.*.stages.prepare"
-    merge: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _after_: [frames]}}
+    merge: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _order_: 100}}
     when: {source_has_key: obs/pixels, program_supports: obs_augmentation}
 ```
+
+  A trick may depend only on stages, keys and the `supports` tags programs declare, never on a preset's own
+  program or step names. A trick that changes nothing fails the build; a patch that matches nothing is a warning.
+- **Masks** are applied only by parts named for it (`MaskedGreedy`, `MaskedSample`, `MaskedArgmax`, …); a codec
+  with a `mask_spec` writes `mask/action`, and every other part ignores it.
 
 ## Development
 

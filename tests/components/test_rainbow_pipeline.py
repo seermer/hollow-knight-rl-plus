@@ -176,3 +176,37 @@ def test_builds_and_updates_on_cuda():
     assert report.updates == {"main": 2}
     assert all(p.is_cuda for p in gpu.model.parameters())
     assert all(p.is_cuda for p in gpu.targets.copies.parameters())
+
+
+def _two_programs(frames_a, frames_b):
+    """Two Rainbow programs on one buffer; each prepares obs/pixels with its own StackFrames."""
+    buf = ReplayBuffer(RECORD, capacity=400, seed=0)
+    buf.extend(synthetic_episode(0, 12, torch.Generator().manual_seed(0)))
+    programs = {}
+    for name, frames in (("a", frames_a), ("b", frames_b)):
+        stages = rainbow_stages()
+        stages["prepare"]["frames"] = frames
+        programs[name] = Program(
+            source=BufferSource(buf), stages=stages, optimize=SingleOptimizer(adam(lr=1e-3)), loop=Replay(8)
+        )
+    algo = PipelineAlgorithm(programs)
+    algo.build(make_model(), Counters())
+    return algo
+
+
+def _frames(fill="repeat", config=True):
+    step = StackFrames(k=4, fill=fill)
+    step.acting = True
+    if config:  # what the builder records for a step written in config
+        step._build_config = {"_target_": "StackFrames", "k": 4, "fill": fill, "acting": True}
+    return step
+
+
+def test_acting_steps_come_from_every_program():
+    """04 §4.1: the actor runs the acting steps of all programs; one written in both runs once."""
+    algo = _two_programs(_frames(), _frames())
+    assert list(algo.acting_steps()) == ["frames"]
+    with pytest.raises(PipelineError, match="both write obs/pixels"):
+        _two_programs(_frames(), _frames("zeros")).acting_steps()  # the actor can build one obs/pixels
+    with pytest.raises(PipelineError, match="both write obs/pixels"):
+        _two_programs(_frames(config=False), _frames(config=False)).acting_steps()  # not known to be one step

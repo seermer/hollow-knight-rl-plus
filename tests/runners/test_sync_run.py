@@ -177,3 +177,38 @@ def test_runner_can_run_twice_and_abandons_open_episodes():
     runner.run([Phase("b", {"env_steps": 20}, CollectSpec(target=CollectTarget(steps=10)))])
     stored = buffer._get(torch.arange(20))
     assert stored["episode_id"].tolist() == [0] * 10 + [1] * 10 and stored["is_init"][10].item()
+
+
+@pytest.mark.parametrize(
+    "override, match",
+    [
+        ("schedule.phases.1.learn.trigger=episode_ends", "unknown learn.trigger"),
+        ("+schedule.phases.1.learn.programs=[mian]", "mian"),
+        ("schedule.phases.1.collect.mode=evaluate", "unknown collect.mode"),
+    ],
+)
+def test_schedule_fields_every_driver_shares_are_checked_at_build(override, match):
+    from hollow_knight_rl_plus import plugins
+    from hollow_knight_rl_plus.cli import compose
+    from hollow_knight_rl_plus.runners.build import BuildError, build_run
+
+    with pytest.raises(BuildError, match=match):
+        build_run(compose(["schedule=tiny", "env.size=36", "run.device=cpu", override]), plugins.registry())
+
+
+def test_the_buffer_is_a_config_target():
+    from hollow_knight_rl_plus import plugins
+    from hollow_knight_rl_plus.cli import compose
+    from hollow_knight_rl_plus.data.replay import ReplayBuffer
+    from hollow_knight_rl_plus.runners.build import build_run
+
+    b = build_run(
+        compose(["schedule=tiny", "env.size=36", "run.device=cpu", f"+buffer._target_={__name__}.SmallReplay"]),
+        plugins.registry(),
+    )
+    buffer = b.runner.collector.sinks["replay"].buffer
+    assert isinstance(buffer, SmallReplay) and isinstance(buffer, ReplayBuffer)
+
+
+class SmallReplay(ReplayBuffer):
+    """A swapped-in buffer (any class meeting the Buffer contract)."""

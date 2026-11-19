@@ -1,6 +1,7 @@
 # @package trick.drq
-# DrQ (Kostrikov et al. 2021): random-shift augmentation of the frames used for learning.
+# DrQ (Kostrikov et al. 2021): random-shift augmentation of the frames used for learning. It runs after the
+# other prepare steps that change obs/pixels (frame stacking): a higher _order_ than theirs, whatever they are named.
 patches:
   - at: "algo.programs.*.stages.prepare"
-    merge: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _after_: [frames]}}
+    merge: {augment: {_target_: RandomShift, pad: 4, keys: [obs/pixels], _order_: 100}}
     when: {source_has_key: obs/pixels, program_supports: obs_augmentation}

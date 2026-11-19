@@ -1,4 +1,4 @@
-# HKRLBridge protocol 0.2.0
+# HKRLBridge protocol 0.3.0
 
 Wire protocol between the helper mod (C#, `mods/HKRLBridge/src`) and the Python client
 (`hollow_knight_rl_plus.envs.hk.mod.ModConnection`). Spec context: 08-helper-mod §3.
@@ -28,19 +28,38 @@ A failed request is answered with `{"type": "error", "reason": ...}`.
 
 | Message | Reply | Notes |
 |---|---|---|
-| `hello {protocol, roles: [...], options: {...}}` | `hello {protocol, mod_version, game_version, unity_version, roles_available, roles, save_dir, actions, focused}` | Major version mismatch or an unknown role is an error. Roles not listed are off. |
+| `hello {protocol, roles: [...], options: {...}}` | `hello {protocol, mod_version, game_version, unity_version, roles_available, roles, save_dir, actions, focused}` | A version mismatch (the major; major.minor while the major is 0) or an unknown role is an error. Roles not listed are off. |
 | `ping` | `pong` | Answered on the socket thread, so it works while the game is blocked in a step. The client sends one per second. |
 | `bye` | none | Turns every role off (vanilla behaviour). |
 | `query` | `query {scene, focused, run_in_background, time_scale, capture_dt, target_fps, vsync, hero, game_state}` | Always available. |
 
 Options: `mute` (bool), `heartbeat_timeout_s` (5), `recovery_grace_s` (30), `max_block_s` (2), `realtime_fps` (60),
-`frame_marker` (false; the hello reply then carries `frame_marker {cell, bits}`).
+`frame_marker` (false; the hello reply then carries `frame_marker {cell, bits}`), `frame_share` (null; 0.3.0, below;
+the hello reply then carries `frame_share {...}`).
 
 **Frame marker.** With `frame_marker` on (and any role on), every rendered frame carries `Time.frameCount mod 2^bits`
 in its bottom-right corner, drawn over the game's GUI: on the bottom row, right-aligned, cells of `cell` x `cell`
 pixels, left to right a white guard cell, a black guard cell, then the bits, most significant first (white = 1).
 Defaults: `cell` 4, `bits` 16, so 72 x 4 pixels. A captured frame is matched to its exact game frame, and so to
 the signal snapshot and events of that frame; the client blanks the marker before using the image.
+
+**Frame share** (0.3.0). Observations from the mod instead of screen capture. Option
+`frame_share {size: [height, width] | null, readback: "sync" | "async", flip_y: false}`. At the end of each frame (in
+step-locked mode only a step's last frame) the mod copies the finished image, GUI included, on the GPU, shrinks it to
+`size` by repeated halving (a box filter, like an area resize; `null` keeps the screen's size), reads it back and
+writes it into a named shared-memory ring, then sets a named auto-reset event. `sync` reads back at once (stalls the
+GPU queue for the small copy); `async` requests the readback and polls it every frame and while the step-locked gate
+holds the game. `flip_y` turns the image upside down (for a graphics API whose screen grab is bottom-up; on
+D3D11, the game's default, it is top-down).
+
+The hello reply carries `frame_share {name, event, width, height, channels, slots, slot_bytes, bytes, readback}`;
+`name` is `Local\hkrl_frames_<port>`. Ring layout, little endian: a 64-byte header {u32 magic `0x52464B48` ("HKFR"),
+u32 version 1, u32 width, u32 height, u32 channels (4, RGBA), u32 slots, u64 slot_bytes, i64 latest_seq at offset
+32}, then `slots` slots of {i64 seq (-1 while being written), i64 frame (`Time.frameCount`), f64 qpc at the end of
+the frame, f64 qpc when written, width x height x 4 bytes RGBA, rows top to bottom}. Sequence `s` goes in slot
+`s mod slots`; the writer sets the slot's seq to -1, writes, sets it to `s`, then latest_seq. A reader copies the
+slot named by latest_seq and accepts it only if the slot's seq equals `s` before and after the copy. Frames carry
+their game frame, so no frame marker is needed.
 
 Roles: `background`, `input`, `signals`, `time`, `reset`. With none enabled the mod is inert. Save isolation is
 not a role: it is on from launch (the game reads its save directory before any client connects).

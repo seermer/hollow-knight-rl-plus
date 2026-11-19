@@ -231,5 +231,8 @@ class Algorithm(Protocol):
     def acting_modules(self) -> Sequence[str]: ...
     def acting_steps(self) -> dict[str, Step]: ...  # copies of the acting-time prepare steps (04 §4.1)
     def acting_step_states(self) -> dict[str, dict]: ...  # their learner-side state, for weight packets
-    def state_dict(self) -> dict: ...
+    def on_policy_programs(self) -> list[str]: ...  # programs that learn only from the current policy's records
+    def describe(self) -> list[str]: ...  # what ``hkrl check`` prints of the learning side
+    def state_dict(self) -> dict: ...  # everything a resume needs, random generators included
     def load_state_dict(self, sd: dict) -> None: ...
+    def after_load(self) -> None: ...  # a checkpoint is loaded (replay included): drop what cannot continue

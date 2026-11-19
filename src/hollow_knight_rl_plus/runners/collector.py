@@ -82,11 +82,14 @@ class Collector:
         self.env.open()
 
     def close(self) -> None:
-        """Abandon an open episode, flush sinks and close the env."""
+        """Abandon an open episode, flush and close sinks (a file sink finishes its queued writes) and close the env."""
         self.abandon_episode()
-        for sink in self.sinks.values():
-            sink.flush()
-        self.env.close()
+        try:
+            for sink in self.sinks.values():
+                sink.flush()
+                sink.close()
+        finally:
+            self.env.close()
 
     def abandon_episode(self) -> EpisodeSummary | None:
         """End the open episode without a final record (phase ends, shutdown).

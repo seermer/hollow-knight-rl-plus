@@ -14,11 +14,17 @@ from .inputs import LOGICAL_INPUTS, InputCapabilities, InputEvent, InputTimeline
 
 class ActionCodec(Protocol):
     """Agent action ⇄ input timeline (02 §4). ``MacroDiscrete``, ``Parameterized`` and ``BinnedParameterized``
-    implement it; plugins add more through the ``action_codec`` group."""
+    implement it; plugins add more through the ``action_codec`` group.
+
+    ``requires_signals``: the record keys (``signals/*``, ``events/*``, …) ``decode()`` and ``mask()`` receive; the
+    env passes exactly these. ``mask_spec``: the leaves ``mask()`` returns, relative to ``mask/`` (e.g.
+    ``action: Binary((N,))`` → ``mask/action``); empty when the codec has no mask, and ``mask()`` returns None.
+    """
 
     action_spec: Composite
     requires_signals: tuple
     state_spec: Composite
+    mask_spec: Composite
     noop: TensorDict
     required_capabilities: InputCapabilities
 
@@ -69,6 +75,7 @@ class MacroDiscrete:
 
     requires_signals: tuple = ()
     state_spec = Composite()
+    mask_spec = Composite()
     required_capabilities = InputCapabilities(background_safe=True, axes=False, min_event_spacing_s=0.0, ack="dispatch")
 
     CLEAN_RULES = ("opposite_directions", "aim_without_use")
@@ -163,6 +170,7 @@ class Parameterized:
     """
 
     requires_signals: tuple = ()
+    mask_spec = Composite()
     required_capabilities = MacroDiscrete.required_capabilities
 
     def __init__(

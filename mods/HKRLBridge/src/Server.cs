@@ -41,8 +41,11 @@ namespace HKRLBridge
             return c / QpcFreq;
         }
 
+        internal int Port { get; private set; }
+
         internal void Start(int port)
         {
+            Port = port;
             _listener = new TcpListener(IPAddress.Loopback, port);
             _listener.Start();
             new Thread(AcceptLoop) { IsBackground = true, Name = "hkrl-accept" }.Start();

@@ -23,6 +23,7 @@ collecting while learning cannot give; they are refused (use ``SyncDriver``).
 
 from __future__ import annotations
 
+import copy
 import logging
 import multiprocessing
 import queue
@@ -30,6 +31,7 @@ import time
 import traceback
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import inf
 from typing import Any
 
 import torch
@@ -99,7 +101,8 @@ class SharedWeightSync:
     """``WeightSync`` across processes (04 §4.2): the acting modules' tensors live in shared memory. ``publish``
     (learner process) copies the model in under a lock and bumps the version; ``poll`` (actor) copies a new
     version out, never blocking on the learner for longer than that copy. Stateful acting-time steps travel with
-    the version through a small queue."""
+    the version through a small queue: every publish queues a copy of ``(version, steps)``, and ``poll`` delivers
+    a version only together with its own steps."""
 
     def __init__(self, model: Any, modules: Sequence[str]) -> None:
         prefixes = tuple(f"blocks.{m}." for m in modules)
@@ -112,30 +115,37 @@ class SharedWeightSync:
         self.lock = _CTX.Lock()
         self.steps: Any = _CTX.Queue()
         self._delivered = -1
-        self._steps: dict[str, dict] = {}
+        self._arrived: dict[int, dict[str, dict]] = {}  # step states received, by version
 
     def publish(self, model: Any, version: int, steps: dict[str, dict] | None = None) -> None:
         state = model.state_dict()
+        snapshot = copy.deepcopy(steps or {})  # the learner keeps changing its own tensors in place
         with self.lock, torch.no_grad():
             for k, t in self.shared.items():
                 t.copy_(state[k])
+            self.steps.put((version, snapshot))  # queued before the version shows
             self.version.value = version
-        if steps:
-            self.steps.put((version, steps))
 
     def poll(self) -> WeightsPacket | None:
+        """The newest version, once its step states have arrived; until then ``None`` (the actor keeps the last
+        packet). Never waits."""
         if self.version.value == self._delivered:
             return None
-        with self.lock:
-            version = int(self.version.value)
-            state = {k: t.clone() for k, t in self.shared.items()}
         while True:
             try:
-                _, self._steps = self.steps.get_nowait()
+                sent, steps = self.steps.get_nowait()
             except queue.Empty:
                 break
+            self._arrived[sent] = steps
+        with self.lock:
+            version = int(self.version.value)
+            if version not in self._arrived:
+                return None
+            state = {k: t.clone() for k, t in self.shared.items()}
+        steps = self._arrived[version]
+        self._arrived = {v: s for v, s in self._arrived.items() if v > version}
         self._delivered = version
-        return WeightsPacket(version=version, state=state, steps=dict(self._steps), created_at=time.time())
+        return WeightsPacket(version=version, state=state, steps=steps, created_at=time.time())
 
 
 @dataclass
@@ -235,8 +245,8 @@ class _LearnerProcess:
                 if not self.handle(msg):
                     return
                 continue  # take everything queued before learning more
-            if self.ending:
-                while self.learn is not None and self.learn.trigger != "now" and self.allowed() > self.done:
+            if self.ending:  # finish the updates still owed; an unlimited budget (continuous) ends with the phase
+                while self.learn is not None and self.learn.trigger != "now" and self.done < self.allowed() < inf:
                     if not self.gate_open():
                         break
                     self.update(chunk)
@@ -304,7 +314,7 @@ class AsyncDriver(SyncDriver):
     def _start(self, collector: Collector, learner: Learner) -> None:
         if self.spawn is None:
             raise ScheduleError("AsyncDriver needs the run config to start its learner process (built by build_run)")
-        on_policy = [n for n, r in learner.algorithm.runners.items() if getattr(r.program.source, "on_policy", False)]
+        on_policy = learner.algorithm.on_policy_programs()
         if on_policy:
             raise ScheduleError(
                 f"AsyncDriver: programs {on_policy} learn on-policy (each rollout must come from the weights that "
@@ -326,6 +336,13 @@ class AsyncDriver(SyncDriver):
         )
         self.process.start()
         self._receive(until="ready", timeout=self.start_timeout_s)
+        # the first complete packet (weights with their step state) before the first decision; polls never wait
+        deadline = time.monotonic() + self.start_timeout_s
+        while (packet := self.sync.poll()) is None:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"no weights from the learner process within {self.start_timeout_s}s")
+            time.sleep(0.01)
+        collector.actor.load_weights(packet)
 
     def _stop(self, collector: Collector) -> None:
         collector.sinks, collector.sync = self._local_sinks, self._local_sync
@@ -366,10 +383,12 @@ class AsyncDriver(SyncDriver):
                 return
 
     # --- phases ---------------------------------------------------------------------------------
-    def run(self, schedule: Schedule, collector: Collector, learner: Learner) -> RunReport:
+    remote_learner = True
+
+    def run(self, schedule: Schedule, collector: Collector, learner: Learner, resume: bool = False) -> RunReport:
         self._start(collector, learner)
         try:
-            return super().run(schedule, collector, learner)
+            return super().run(schedule, collector, learner, resume)
         finally:
             self._stop(collector)
 

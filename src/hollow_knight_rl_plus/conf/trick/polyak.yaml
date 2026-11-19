@@ -1,6 +1,0 @@
-# @package trick.polyak
-# Soft target updates every step instead of periodic hard copies.
-patches:
-  - at: "algo.programs.*.stages.after.target"
-    set: {_target_: TargetUpdate, every: 1, tau: 0.005}
-    when: {slot_present: algo.programs.main.stages.after.target}

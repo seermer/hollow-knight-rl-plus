@@ -17,7 +17,7 @@ namespace HKRLBridge
     {
         public const string Guid = "hkrl.bridge";
         public const string Name = "HKRL Bridge";
-        public const string Version = "0.2.0";
+        public const string Version = "0.3.0";
 
         internal static ManualLogSource Log;
 
@@ -35,6 +35,7 @@ namespace HKRLBridge
             new Harmony(Guid).PatchAll(typeof(Plugin).Assembly);
             Bridge.Start(port);
             FrameMarker.Create();
+            FrameShare.Create();
             Log.LogInfo($"{Name} {Version} listening on 127.0.0.1:{port}; saves {(isolate ? saveDir : "not isolated")}");
         }
     }

@@ -26,6 +26,7 @@ class SampleRequest:
 
 | Part | Config path | v1 implementation |
 |---|---|---|
+| Buffer | `buffer._target_` | `ReplayBuffer(spec, capacity, storage, sampler, seed)` (default); any `Buffer` takes its place, given the stored spec, the run's seed and the built `sampler` when it takes them |
 | Storage | `buffer.storage` | torchrl `LazyTensorStorage` (RAM), `LazyMemmapStorage` (disk) |
 | Writer | (built into `ReplayBuffer`) | ring; append-only and immutable (datasets) when needed |
 | Sampler | `buffer.sampler` | `AnchorSampler(prioritized, alpha, beta, eps)`: uniform or prioritized anchors over a sum tree (`ops/sum_tree.py`); on-policy epochs read whole rollouts instead (`RolloutSource.snapshot`, 05 §4.1) |

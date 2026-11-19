@@ -12,7 +12,8 @@ from ..core import keys as K
 from ..core.counters import CounterSnapshot
 from ..core.keys import Key, NormKey, as_key
 from ..core.specs import Categorical, Composite, Unbounded
-from .distributions import Policy, default_policy
+from ..ops.masks import legal_only
+from .distributions import MaskedCategoricalPolicy, Policy, default_policy
 from .schedules import ScalarSchedule, as_schedule
 
 
@@ -31,7 +32,7 @@ class ActionSelector:
     """
 
     requires: tuple[NormKey, ...] = ()
-    optional: tuple[NormKey, ...] = (K.MASK_ACTION,)  # read when the env provides it
+    optional: tuple[NormKey, ...] = ()
     behavior_spec: Composite = Composite()
 
     def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
@@ -46,17 +47,15 @@ def _single_categorical(action_spec: Composite, action_key: NormKey) -> Categori
     return spec if isinstance(spec, Categorical) else None
 
 
-def _legal(td: TensorDict, n: int) -> Tensor | None:
-    mask = td.get(K.MASK_ACTION, None)
-    if mask is None:
-        return None
+def _mask(td: TensorDict, n: int) -> Tensor:
+    mask = td.get(K.MASK_ACTION)
     if mask.shape[-1] != n:
         raise ValueError(f"mask/action has {mask.shape[-1]} entries for {n} actions")
     return mask.bool()
 
 
 class Greedy(ActionSelector):
-    """argmax of ``q_key`` over legal actions (``mask/action`` if present)."""
+    """argmax of ``q_key`` over every action (``MaskedGreedy``: legal actions only)."""
 
     def __init__(self, q_key: Key = "pred/q", action_key: Key = "action/index") -> None:
         self.q_key, self.action_key = as_key(q_key), as_key(action_key)
@@ -68,18 +67,15 @@ class Greedy(ActionSelector):
         return only and _single_categorical(action_spec, self.action_key) is not None
 
     def greedy(self, td: TensorDict) -> Tensor:
-        q = td.get(self.q_key)
-        legal = _legal(td, q.shape[-1])
-        if legal is not None:
-            q = q.masked_fill(~legal, float("-inf"))
-        return q.argmax(-1)
+        return td.get(self.q_key).argmax(-1)
 
     def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
         return TensorDict({self.action_key: self.greedy(td)}, batch_size=td.batch_size)
 
 
 class EpsilonGreedy(Greedy):
-    """Greedy with probability ``1 - ε``, else uniform over legal actions; writes ``behavior/epsilon``."""
+    """Greedy with probability ``1 - ε``, else uniform over every action; writes ``behavior/epsilon``
+    (``MaskedEpsilonGreedy``: legal actions only)."""
 
     def __init__(
         self, epsilon: float | ScalarSchedule, q_key: Key = "pred/q", action_key: Key = "action/index"
@@ -93,17 +89,65 @@ class EpsilonGreedy(Greedy):
         greedy = self.greedy(td)
         spec = _single_categorical(ctx.action_spec, self.action_key)
         assert spec is not None
-        random = spec.rand(td.batch_size, generator=ctx.rng, mask=_legal(td, spec.n)).to(greedy.device)
+        random = self.random(td, spec, ctx).to(greedy.device)
         explore = torch.rand(td.batch_size, generator=ctx.rng).to(greedy.device) < eps
         out = torch.where(explore, random, greedy)
         return TensorDict(
             {self.action_key: out, ("behavior", "epsilon"): torch.full(td.batch_size, eps)}, batch_size=td.batch_size
         )
 
+    def random(self, td: TensorDict, spec: Categorical, ctx: ActorContext) -> Tensor:
+        return spec.rand(td.batch_size, generator=ctx.rng)
+
 
 class Uniform(ActionSelector):
-    """Uniform random actions from the action spec (warm-up). ``mask/action`` restricts the first categorical
-    field (the action type of a hybrid action; the env's mask is over that field)."""
+    """Uniform random actions from the action spec, every action alike (warm-up). ``MaskedUniform``: legal
+    actions only."""
+
+    def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
+        out = TensorDict({}, batch_size=td.batch_size)
+        for k, spec in ctx.action_spec.leaves():
+            out.set((*K.ACTION, *k), spec.rand(td.batch_size, generator=ctx.rng))
+        return out
+
+
+# --- masked selectors: legal actions only; the env must provide mask/action (its codec's mask, 02 §4) ---------
+
+
+class MaskedGreedy(Greedy):
+    """argmax of ``q_key`` over the legal actions of ``mask/action``."""
+
+    def __init__(self, q_key: Key = "pred/q", action_key: Key = "action/index") -> None:
+        super().__init__(q_key, action_key)
+        self.requires = (self.q_key, K.MASK_ACTION)
+
+    def greedy(self, td: TensorDict) -> Tensor:
+        q = td.get(self.q_key)
+        return legal_only(q, _mask(td, q.shape[-1])).argmax(-1)
+
+
+class MaskedEpsilonGreedy(EpsilonGreedy):
+    """``EpsilonGreedy`` over the legal actions of ``mask/action``, for the greedy and the random choice."""
+
+    def __init__(
+        self, epsilon: float | ScalarSchedule, q_key: Key = "pred/q", action_key: Key = "action/index"
+    ) -> None:
+        super().__init__(epsilon, q_key, action_key)
+        self.requires = (self.q_key, K.MASK_ACTION)
+
+    def greedy(self, td: TensorDict) -> Tensor:
+        q = td.get(self.q_key)
+        return legal_only(q, _mask(td, q.shape[-1])).argmax(-1)
+
+    def random(self, td: TensorDict, spec: Categorical, ctx: ActorContext) -> Tensor:
+        return spec.rand(td.batch_size, generator=ctx.rng, mask=_mask(td, spec.n))
+
+
+class MaskedUniform(Uniform):
+    """Uniform random actions; ``mask/action`` restricts the first categorical field (the action type of a
+    hybrid action: the env's mask is over that field)."""
+
+    requires = (K.MASK_ACTION,)
 
     def __call__(self, td: TensorDict, ctx: ActorContext) -> TensorDict:
         out = TensorDict({}, batch_size=td.batch_size)
@@ -111,13 +155,13 @@ class Uniform(ActionSelector):
         for k, spec in ctx.action_spec.leaves():
             mask = None
             if isinstance(spec, Categorical) and not masked:
-                mask, masked = _legal(td, spec.n), True
+                mask, masked = _mask(td, spec.n), True
             out.set((*K.ACTION, *k), spec.rand(td.batch_size, generator=ctx.rng, mask=mask))
         return out
 
 
 class Sample(ActionSelector):
-    """Samples the policy over legal actions; writes ``behavior/log_prob``, which on-policy losses compare against
+    """Samples the policy; writes ``behavior/log_prob``, which on-policy losses compare against
     (05 §4.1). With ``mode=True`` takes the most likely action instead (the log probability is still that
     action's). ``dist`` is the policy (04 §2; the builder passes ``model.dist`` when the config sets one); without
     it, one categorical field ``action_key`` from ``logits_key``."""
@@ -132,7 +176,7 @@ class Sample(ActionSelector):
         self.dist = default_policy(dist, logits_key, action_key)
         self.mode = mode
         self.requires = self.dist.requires
-        self.optional = tuple(dict.fromkeys((*self.dist.optional, K.MASK_ACTION)))
+        self.optional = self.dist.optional
         self.behavior_spec = Composite().set(K.BEHAVIOR_LOG_PROB, Unbounded())
 
     def compatible(self, action_spec: Composite) -> bool:
@@ -144,3 +188,20 @@ class Sample(ActionSelector):
         out = TensorDict({K.ACTION: action}, batch_size=td.batch_size)
         out.set(K.BEHAVIOR_LOG_PROB, dist.log_prob(action))
         return out
+
+
+class MaskedSample(Sample):
+    """``Sample`` whose default policy is ``MaskedCategoricalPolicy``: no probability on actions ``mask/action``
+    marks illegal. With ``dist`` given, that policy decides (a masked one, or not)."""
+
+    def __init__(
+        self,
+        logits_key: Key = "pred/logits",
+        action_key: Key = "action/index",
+        mode: bool = False,
+        dist: Policy | None = None,
+    ) -> None:
+        if dist is None:
+            key = as_key(action_key)
+            dist = MaskedCategoricalPolicy(logits_key, field=key[-1])
+        super().__init__(logits_key, action_key, mode, dist)

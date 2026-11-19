@@ -70,12 +70,13 @@ class Runner:
         self.learner = Learner(algorithm, self.sync, publish_every)
         self.driver = driver or SyncDriver(counters, events)
 
-    def run(self, schedule: Schedule) -> RunReport:
+    def run(self, schedule: Schedule, resume: bool = False) -> RunReport:
+        """``resume``: continue the schedule at the counters' phase (after ``checkpoint.load``)."""
         self.driver.validate(schedule, self.collector.env.can_park)
-        self.collector.open()
         try:
+            self.collector.open()  # inside: a failed start still closes the env (stops the game it launched)
             self.learner.publish_weights()  # version 0 before the first collection (04 §4.2)
-            report = self.driver.run(schedule, self.collector, self.learner)
+            report = self.driver.run(schedule, self.collector, self.learner, resume)
             info = getattr(self.collector.env, "run_info", None)  # optional env health summary
             if info is not None:
                 report.metrics.update({f"env/{k}": float(v) for k, v in info().items()})

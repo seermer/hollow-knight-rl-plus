@@ -1,8 +1,8 @@
 """``HKEnv``: Hollow Knight boss fights as an ``EnvAdapter`` (spec 02).
 
-v1 parts, chosen in M0: the helper mod for input (``ModSocketSink``), signals, events, resets and time;
-Windows.Graphics.Capture for pixels. Swappable through config: the action codec, the observation pipeline,
-reward terms, termination rules and the clock mode.
+The helper mod provides input (``ModSocketSink``), signals, events, resets, time and, by default, the frames
+(``ModFrameSource``; ``WgcFrameSource`` captures the window instead). Swappable through config: the frame source,
+the clock, the action codec, the observation pipeline, reward terms and termination rules.
 
 Clock modes (08 §4.4):
 
@@ -11,7 +11,8 @@ Clock modes (08 §4.4):
   step rendered, and the signals are the snapshot of that exact frame. Learning can run between any two steps.
 - ``realtime`` (evaluation default): the game runs at 1x; the env sends the timeline right after the
   observation, then takes the first frame that arrives at or after the end of the tick and at least ``settle_s``
-  after the game consumed the input (02 §2.1).
+  after the game consumed the input (02 §2.1). Learning is allowed here too, but the game keeps running during an
+  update; for long updates use the ``AsyncDriver``.
 
 ``input_mode="human"`` is for demonstrations (03 §6): the mod injects nothing (its input role stays off), the player
 plays at the realtime clock, and ``step()`` ignores its action and only waits out the tick. Every record holds
@@ -34,12 +35,14 @@ from tensordict import TensorDict
 
 from ...core import keys as K
 from ...core.env import EnvHealth
+from ...core.keys import as_key, key_str
 from ...core.reward import RewardFn, RewardTerm, Termination, TerminationRule, first_termination
 from ...core.specs import Binary, Composite, Meta, Unbounded
 from ..base.codecs import ActionCodec
 from ..base.inputs import LOGICAL_INPUTS, InputTimeline
 from ..base.obs import PixelObs
 from . import parts
+from .frames import HKFrames, ModFrames
 from .mod import ModConnection, ModError
 
 log = logging.getLogger(__name__)
@@ -78,7 +81,7 @@ class HKEnv:
         port: int = 47100,
         window: tuple[int, int] = (1280, 720),
         mod_options: Mapping[str, Any] | None = None,
-        frame_marker: bool = True,
+        frames: HKFrames | None = None,
         input_mode: Literal["agent", "human"] = "agent",
     ) -> None:
         if input_mode not in ("agent", "human"):
@@ -92,6 +95,7 @@ class HKEnv:
         if not codec.required_capabilities.axes <= parts.ModSocketSink.capabilities.axes:
             raise ValueError("the codec needs analog axes the input sink does not offer")
         self.codec, self.obs = codec, obs
+        self._codec_reads = tuple(as_key(k) for k in getattr(codec, "requires_signals", ()))
         self.reward = RewardFn(reward)
         self.termination = {n: r for n, r in termination.items() if r is not None}
         self.scenario = dict(scenario)
@@ -101,22 +105,29 @@ class HKEnv:
         self.clock, self.fps, self.frames_per_step = clock, int(fps), int(frames_per_step)
         self.clocks = {"train": clock, "eval": eval_clock or clock}
         self.tick_s = self.frames_per_step / self.fps
+        if stale_policy not in ("invalidate", "repeat"):
+            raise ValueError(f"unknown stale_policy {stale_policy!r}")
         self.settle_s, self.stale_policy = float(settle_s), stale_policy
         self.frame_timeout_s, self.ack_timeout_s = float(frame_timeout_s), float(ack_timeout_s)
         self.reset_attempts = int(reset_attempts)
         self.launch, self.game_dir, self.port, self.window_size = launch, game_dir, int(port), tuple(window)
-        # frame_marker: the mod draws the frame counter into each frame, so every observation is matched to its
-        # exact game frame, signal snapshot and events (blanked before the observation pipeline)
+        # frames: where observations come from (envs/hk/frames.py): ModFrames (the mod shares each finished
+        # frame, the default) or WgcFrames (screen capture). Measured: docs/results/2026-11-18-frame-source.md
+        self.frames = frames if frames is not None else ModFrames()
         self.mod_options = {
             "mute": True,
             "realtime_fps": self.fps,
             "max_block_s": 2.0,
-            "frame_marker": bool(frame_marker),
+            "frame_marker": bool(self.frames.marker),
+            **self.frames.mod_options(obs),
             **(mod_options or {}),
         }
+        self._hello: dict = {}
+        self._opened = False
         self.marker: Any = None
 
         self.action_spec = codec.action_spec
+        self._obs_keys = [k for k, _ in obs.spec.leaves()]
         self.record_spec = self._record_spec()
         missing = [k for k in self.reward.requires if k not in self.record_spec]
         for rule in self.termination.values():
@@ -150,7 +161,6 @@ class HKEnv:
             "focus_checks": 0,
             "focus_taken": 0,
             "marker_misses": 0,  # frames without a readable marker while stepping an episode
-            "marker_late": 0,
             "sync_frames": 0,
             "sync_marker_misses": 0,  # the same while catching capture up at a reset (harmless: frames skipped)
         }
@@ -184,19 +194,56 @@ class HKEnv:
             spec = spec.set((*K.INPUT, name), Binary(meta=pressed))
         for k, leaf in self.codec.state_spec.leaves():  # the codec state this record's action is decoded with
             spec = spec.set((*K.INPUT, "codec_state", *k), leaf.with_meta(provenance="input"))
+        missing = [key_str(k) for k in self._codec_reads if k not in spec]
+        if missing:
+            raise ValueError(f"the codec's requires_signals {missing} are not in the record")
+        privileged = any(spec[k].meta.privileged for k in self._codec_reads)
+        for k, leaf in self._mask_spec().leaves():  # legal actions after this record (02 §4)
+            spec = spec.set((*K.MASK, *k), leaf.with_meta(provenance="derived", privileged=privileged))
         return spec
+
+    def _mask_spec(self) -> Composite:
+        return getattr(self.codec, "mask_spec", None) or Composite()
+
+    def _codec_signals(self, rec: TensorDict) -> TensorDict:
+        """The record keys the codec declared in ``requires_signals``, and only those (02 §4)."""
+        return rec.select(*self._codec_reads) if self._codec_reads else TensorDict({}, batch_size=[])
+
+    def _obs_leaves(self, out: Any):
+        """The observation pipeline returns one tensor (its spec's only leaf) or a TensorDict/mapping with exactly
+        its spec's leaves."""
+        keys = self._obs_keys
+        if isinstance(out, torch.Tensor):
+            if len(keys) != 1:
+                raise ValueError(f"the observation pipeline returned one tensor but its spec has leaves {keys}")
+            return [(keys[0], out)]
+        td = out if isinstance(out, TensorDict) else TensorDict(dict(out), batch_size=[])
+        norm = sorted((k,) if isinstance(k, str) else tuple(k) for k in td.keys(include_nested=True, leaves_only=True))
+        if norm != sorted(keys):
+            raise ValueError(f"the observation pipeline returned {norm}, its spec declares {sorted(keys)}")
+        return [(k, td.get(k)) for k in keys]
 
     # ---- lifecycle ------------------------------------------------------------------------------------
 
     def open(self) -> None:
         if self.mod is not None:
             return
-        self._start_game()  # the game window opens in front; the user moves it back (alt+tab), nothing is automated
+        self._opened = True
+        if self.launcher is None:  # a reconnect keeps a game that is still running
+            self._start_game()  # the game window opens in front; the user moves it back (alt+tab), nothing is automated
+        try:
+            self._connect()
+        except BaseException:
+            self._release()  # all or nothing: a retry starts from a clean state (the game is kept)
+            raise
+
+    def _connect(self) -> None:
         self.mod = ModConnection(port=self.port)
         self.feed = parts.ModFeed(self.mod)
         self.sink = parts.ModSocketSink(self.mod)
         roles = ROLES if self.input_mode == "agent" else [r for r in ROLES if r != "input"]
         hello = self.mod.open(roles, self.mod_options, timeout=120.0)
+        self._hello = dict(hello)
         log.info("helper mod %s, game %s", hello.get("mod_version"), hello.get("game_version"))
         if hello.get("frame_marker"):
             from .capture import FrameMarker
@@ -249,17 +296,20 @@ class HKEnv:
             restore_in_background(hwnd)
 
     def _open_capture(self, hwnd: int) -> Any:
-        from .capture import WgcFrameSource
-
-        cap = WgcFrameSource(hwnd)
-        cap.open()
-        return cap
+        return self.frames.open(hwnd, self._hello)
 
     def _restore_window(self) -> None:
         assert self.hwnd is not None
         self._place_window(self.hwnd)
 
     def close(self) -> None:
+        self._release()
+        if self.launcher is not None:
+            self.launcher.stop()
+            self.launcher = None
+
+    def _release(self) -> None:
+        """Drop the mod connection and the capture; the game keeps running."""
         if self.mod is not None:
             try:
                 self._release_inputs()
@@ -271,19 +321,20 @@ class HKEnv:
         if self.capture is not None:
             self.capture.close()
             self.capture = None
-        if self.launcher is not None:
-            self.launcher.stop()
-            self.launcher = None
+        self.hwnd = None
 
     def _recover(self, restart: bool = False) -> None:
         """Reconnect, or relaunch the game if it is gone (or ``restart``: stuck in a state resets cannot leave)."""
         game_gone = self.launcher is not None and (self.launcher.proc is None or self.launcher.proc.poll() is not None)
-        mod_lost = self.mod is None or not self.mod.health().connected
+        mod_lost = self.mod is None or self.capture is None or not self.mod.health().connected
         if not (game_gone or mod_lost or restart):
             return
         log.warning("recovering: %s", "restarting the game" if restart or game_gone else "reconnecting")
         self.stats["relaunches"] += int(game_gone or restart)
-        self.close()
+        if game_gone or restart:
+            self.close()
+        else:
+            self._release()  # reconnect to the running game: no relaunch
         self.open()
 
     def park(self) -> None:
@@ -310,13 +361,13 @@ class HKEnv:
     # ---- episode ----------------------------------------------------------------------------------------
 
     def reset(self) -> TensorDict:
-        if self.mod is None:
+        if not self._opened:
             raise RuntimeError("HKEnv.open() must be called before reset")
         err: Exception | None = None
         before, launches = self._foreground(), self.stats["relaunches"]
         for attempt in range(self.reset_attempts):
             try:
-                if attempt or self._fault is not None:
+                if attempt or self._fault is not None or self.mod is None:  # mod None: an earlier open failed
                     self._recover(restart=attempt >= 2 and self.launcher is not None)  # stuck game: restart it
                 rec = self._reset_once()
                 if (
@@ -337,7 +388,7 @@ class HKEnv:
             self.clock, self._next_clock = self._next_clock, None
         self._release_inputs()
         self.mod.request({"type": "time.mode", "mode": "realtime"})  # resets need frames to run; leaves a pause
-        if self.capture.minimised():
+        if self.frames.needs_visible and self.capture.minimised():
             self._restore_window()
         sc = self.scenario
         req = {"type": "reset.boss", "scene": sc["scene"], "level": int(sc["level"])}
@@ -372,7 +423,8 @@ class HKEnv:
         assert self.sink is not None and self.feed is not None
         act = action.get(K.ACTION)
         act = act.reshape(-1)[0] if act.batch_dims else act
-        timeline, self._codec_state = self.codec.decode(act, TensorDict({}), self._codec_state, self.tick_s)
+        signals = self._codec_signals(self._prev)
+        timeline, self._codec_state = self.codec.decode(act, signals, self._codec_state, self.tick_s)
         self._t += 1
         t0 = time.perf_counter()
         before = int(self._prev["time", "frame"])
@@ -448,7 +500,11 @@ class HKEnv:
 
     def _read_marker(self, frame, near: int) -> int | None:
         """The game frame a captured frame shows, from the mod's marker (None without one); blanks the marker."""
-        if self.marker is None or isinstance(frame, _Stale):
+        if isinstance(frame, _Stale):
+            return None
+        if getattr(frame, "game_frame", None) is not None:  # mod frames say which frame they show
+            return int(frame.game_frame)
+        if self.marker is None:
             return None
         value = self.marker.read(frame.pixels)
         if value is None:
@@ -479,8 +535,9 @@ class HKEnv:
 
     def _locked_frame(self, reached: int, timeout: float | None = None):
         """Step-locked: the frame that shows game frame ``reached`` (the step's last), and its snapshot. Without a
-        marker, the newest frame once no newer one arrives for ``settle_s``."""
-        if self.marker is None:
+        marker (or mod frames, which carry their frame), the newest frame once no newer one arrives for
+        ``settle_s``."""
+        if self.marker is None and not self.frames.exact:
             frame = self._frame(lambda: self.capture.settled(self._frame_index, self.settle_s, self.frame_timeout_s))
             return frame, self.feed.at_frame(reached, self.frame_timeout_s)
 
@@ -503,13 +560,13 @@ class HKEnv:
                     ) from None
                 shown = self._read_marker(f, reached)
                 seen.append(shown)
-                if shown is not None and shown >= reached:
-                    if shown > reached:
-                        self.stats["marker_late"] += 1
+                if shown is not None and shown > reached:  # step-locked: pixels and signals must be one frame
+                    raise EnvFault(f"captured frame shows game frame {shown}, the step reached {reached}")
+                if shown == reached:
                     return f
                 prev = f.index
 
-        frame = self._frame(find)
+        frame = self._frame(find)  # the pixels show frame `reached` exactly: the signals must be its own too
         return frame, self.feed.at_frame(reached, self.frame_timeout_s)
 
     def _snapshot_of(self, frame):
@@ -560,7 +617,9 @@ class HKEnv:
             **{("events", f): v for f, v in parts.hero_events(events).items()},
             ("signals", "clock", "t"): self._t * self.tick_s,
         }
-        rec = TensorDict({K.PIXELS: obs}, batch_size=[])
+        rec = TensorDict({}, batch_size=[])
+        for k, v in self._obs_leaves(obs):
+            rec.set((*K.OBS, *k), v)
         for key, v in values.items():
             leaf = self.record_spec[key]
             rec.set(key, torch.tensor(bool(v) if leaf.dtype == torch.bool else v, dtype=leaf.dtype))
@@ -579,6 +638,13 @@ class HKEnv:
             rec.set((*K.INPUT, name), torch.tensor(name in pressed))
         for k, _ in self.codec.state_spec.leaves():
             rec.set((*K.INPUT, "codec_state", *k), self._codec_state.get(k).clone())
+        mask_spec = self._mask_spec()
+        if not mask_spec.is_empty():  # with the codec state the next decode() uses
+            legal = self.codec.mask(self._codec_signals(rec), self._codec_state)
+            if legal is None:
+                raise ValueError("the codec declares mask_spec but mask() returned None")
+            for k, _ in mask_spec.leaves():
+                rec.set((*K.MASK, *k), legal.get(k))
         return rec
 
     def _finish(self, rec: TensorDict) -> TensorDict:

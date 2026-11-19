@@ -55,6 +55,20 @@ class SyncDriver:
     def __init__(self, counters: Counters, events: EventBus | None = None) -> None:
         self.counters = counters
         self.events = events or EventBus()
+        self.phase_state = self._fresh_phase_state()
+        self._entering = True
+
+    @staticmethod
+    def _fresh_phase_state() -> dict:
+        """What the current phase has accumulated: its episodes (for the phase summary) and the fractional
+        updates a replay ratio carries to the next trigger. Saved in checkpoints so a resume continues the phase."""
+        return {"episodes": [], "carry": 0.0}
+
+    def state_dict(self) -> dict:
+        return {"phase_state": {"episodes": list(self.phase_state["episodes"]), "carry": self.phase_state["carry"]}}
+
+    def load_state_dict(self, sd: dict) -> None:
+        self.phase_state = dict(sd["phase_state"])
 
     def validate(self, schedule: Schedule, can_park: bool) -> None:
         for phase in schedule:
@@ -90,16 +104,32 @@ class SyncDriver:
             if learn.ratio is None and learn.per_trigger is None:
                 raise ScheduleError(f"phase {phase.name!r}: learn needs ratio or per_trigger")
 
-    def run(self, schedule: Schedule, collector: Collector, learner: Learner) -> RunReport:
+    #: whether the learner's state lives in another process (a checkpoint must not read this one's copy)
+    remote_learner = False
+
+    def run(self, schedule: Schedule, collector: Collector, learner: Learner, resume: bool = False) -> RunReport:
+        """Run the phases in order. ``resume``: continue at the counters' phase (restored from a checkpoint),
+        keeping where that phase started. A run that raises emits ``run_failed`` first (a checkpoint saves then)."""
         self.validate(schedule, collector.env.can_park)
         report = RunReport()
         start = time.monotonic()
-        self.events.emit("run_start", self.counters.snapshot())
-        for index, phase in enumerate(schedule):
-            self.counters.start_phase(phase.name, index)
-            self.events.emit("phase_start", self.counters.snapshot(), phase=phase.name)
-            self._run_phase(phase, collector, learner, report)
-            self.events.emit("phase_end", self.counters.snapshot(), phase=phase.name)
+        first = self.counters.phase_index if resume else 0
+        self.events.emit("run_start", self.counters.snapshot(), resumed=resume)
+        try:
+            for index, phase in enumerate(schedule):
+                if index < first:
+                    continue
+                resumed = resume and index == first  # continue the phase: no on_enter, its state kept
+                if not resumed:
+                    self.counters.start_phase(phase.name, index)
+                    self.phase_state = self._fresh_phase_state()
+                self._entering = not resumed
+                self.events.emit("phase_start", self.counters.snapshot(), phase=phase.name)
+                self._run_phase(phase, collector, learner, report)
+                self.events.emit("phase_end", self.counters.snapshot(), phase=phase.name)
+        except BaseException as e:  # Ctrl+C included: the learning so far is kept
+            self.events.emit("run_failed", self.counters.snapshot(), error=repr(e))
+            raise
         report.wall_s = time.monotonic() - start
         report.metrics["run/wall_h"] = report.wall_s / 3600
         self.events.emit("run_end", self.counters.snapshot(), metrics=dict(report.metrics))
@@ -127,7 +157,8 @@ class SyncDriver:
                     buffer.clear()
 
     def _run_phase(self, phase: Phase, collector: Collector, learner: Learner, report: RunReport) -> None:
-        self._enter(phase, collector)
+        if self._entering:
+            self._enter(phase, collector)
         until = condition(phase.until)
         gate = condition(phase.learn.when) if phase.learn is not None and phase.learn.when is not None else None
         default_selector = collector.actor.selector
@@ -135,8 +166,8 @@ class SyncDriver:
             collector.set_actor_mode(phase.collect.mode)
             collector.actor.set_selector(phase.collect.selector or default_selector)
             collector.tags = phase.collect.tags
-        carry = 0.0
-        phase_episodes: list[EpisodeSummary] = []
+        state = self.phase_state
+        phase_episodes: list[EpisodeSummary] = state["episodes"]
         try:
             while not until(self.counters.snapshot(), report.metrics):
                 metrics: dict[str, float] = {}
@@ -146,7 +177,7 @@ class SyncDriver:
                     steps = got.steps
                     metrics.update(episode_metrics(phase.collect.mode, got.episodes))
                     metrics.update(self._env_health(collector))
-                    phase_episodes += got.episodes
+                    phase_episodes.extend(got.episodes)
                     for ep in got.episodes:
                         self.events.emit("episode_end", self.counters.snapshot(), summary=ep)
                 learn = phase.learn
@@ -154,8 +185,9 @@ class SyncDriver:
                     if learn.per_trigger is not None:
                         n = learn.per_trigger
                     else:  # replay ratio; fractional updates carry over to the next trigger
-                        carry += (learn.ratio or 0.0) * steps
-                        n, carry = int(carry), carry - int(carry)
+                        state["carry"] += (learn.ratio or 0.0) * steps
+                        n = int(state["carry"])
+                        state["carry"] -= n
                     if n > 0:
                         if learn.trigger == "episode_end":
                             collector.park()

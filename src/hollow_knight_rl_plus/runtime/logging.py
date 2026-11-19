@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -20,10 +21,21 @@ class MetricsLogger:
     The file stays open; it is flushed with each console summary and at phase and run ends.
     """
 
-    def __init__(self, path: str | Path | None = None, every_s: float = 30.0, echo: Callable[[str], None] = print):
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        every_s: float = 30.0,
+        echo: Callable[[str], None] | None = None,
+        output_dir: str | Path | None = None,
+    ):
+        """``path``: the CSV; default ``<output_dir>/metrics.csv`` (the run directory), none without either.
+        ``echo``: where summaries go; default the ``hkrl`` logger."""
+        if path is None and output_dir is not None:
+            path = Path(output_dir) / "metrics.csv"
         self.path = Path(path) if path is not None else None
-        self.every_s, self.echo = every_s, echo
+        self.every_s, self.echo = every_s, echo or logging.getLogger("hkrl").info
         self._last_print = 0.0
+        self._steps0 = 0
         self._t0 = time.monotonic()
         self._latest: dict[str, float] = {}
         self._file: IO[str] | None = None
@@ -36,6 +48,8 @@ class MetricsLogger:
             self._write(str(event.payload.get("phase", "")), event, metrics)
             if time.monotonic() - self._last_print >= self.every_s:
                 self._print(event)
+        elif event.kind == "run_start":  # steps/s counts from here (a resume starts from its restored counters)
+            self._steps0, self._t0 = event.counters.env_steps, time.monotonic()
         elif event.kind in ("phase_end", "run_end"):
             self._print(event)
             if event.kind == "run_end":
@@ -66,9 +80,10 @@ class MetricsLogger:
             self._file.flush()
         c = event.counters
         wall = time.monotonic() - self._t0
+        sps = (c.env_steps - self._steps0) / max(wall, 1e-9)  # since run_start
         head = (
             f"[{c.phase or event.kind}] steps={c.env_steps} eps={c.episodes} "
-            f"updates={sum(c.updates.values())} sps={c.env_steps / max(wall, 1e-9):.0f}"
+            f"updates={sum(c.updates.values())} sps={sps:.0f}"
         )
         parts = [head]
         for key in ("train/return", "eval/return_mean", "main/loss/td"):

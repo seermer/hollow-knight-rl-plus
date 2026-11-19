@@ -236,7 +236,7 @@ class PolicyGradient(Step):
         self.advantage_key, self.return_key = as_key(advantage_key), as_key(return_key)
         self.normalize, self.decay = normalize, as_schedule(decay)
         self.requires = requirements(*self.dist.requires, *self.dist.action_keys, self.advantage_key, self.return_key)
-        self.optional = requirements(*self.dist.optional, K.MASK_ACTION)
+        self.optional = requirements(*self.dist.optional)
         self.scale: float | None = None
 
     @property

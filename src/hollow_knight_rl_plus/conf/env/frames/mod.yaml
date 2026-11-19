@@ -1,0 +1,6 @@
+# The helper mod shares each finished frame (protocol 0.3.0 frame_share): the env=hk default.
+# Comparison with screen capture: docs/results/2026-11-18-frame-source.md
+_target_: ModFrames
+size: ${env.obs.size}     # [H, W] the mod shrinks to on the GPU; null = full window (also used with obs.crop)
+readback: sync            # sync | async (async: one frame older in realtime, no faster)
+flip_y: null              # null = the mod's default (no flip); true only for a bottom-up screen grab

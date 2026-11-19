@@ -32,6 +32,8 @@ class ModSocketSink:
     def submit(self, timeline: InputTimeline) -> int:
         sid = self.mod.send({"type": "input.timeline", "events": timeline.to_wire()})
         self._sent[sid] = time.perf_counter()
+        while len(self._sent) > 1024:  # receipts never asked for (e.g. after a fault)
+            del self._sent[next(iter(self._sent))]
         return sid
 
     def receipt(self, id: int, timeout: float = 0.0) -> InputReceipt:
@@ -56,7 +58,7 @@ class ModSocketSink:
 
     def release_all(self) -> None:
         try:
-            self.mod.send({"type": "input.release_all"})
+            self.mod.send({"type": "input.release_all"}, expect_reply=False)
         except (ModError, OSError):
             pass  # the mod releases everything itself when the connection drops (08 §6)
 
@@ -89,14 +91,17 @@ class ModFeed:
         self.events = [e for e in self.events if e["frame"] >= frame]
 
     def at_frame(self, frame: int, timeout: float) -> Message:
-        """The snapshot of ``frame`` (or the first one after it, if the mod skipped it)."""
+        """The snapshot of ``frame`` (the mod sends one per frame). Only ``frame``'s own: pixels and signals must
+        be one frame, so a later one instead raises ``ModError`` (the step faults)."""
         deadline = time.perf_counter() + timeout
         while True:
             self._pull()
             hits = [s for s in self.snaps if s["frame"] >= frame]
             if hits:
-                exact = [s for s in hits if s["frame"] == frame]
-                return exact[0] if exact else hits[0]
+                same = [s for s in hits if s["frame"] == frame]
+                if same:
+                    return same[0]
+                raise ModError(f"no signal snapshot for frame {frame}; the next is frame {hits[0]['frame']}")
             left = deadline - time.perf_counter()
             if left <= 0:
                 raise ModError(f"no signal snapshot for frame {frame} within {timeout}s")

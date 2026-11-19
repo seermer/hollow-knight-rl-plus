@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -185,6 +186,50 @@ def _evaluate(when: Mapping[str, Any], parts: Sequence[str], cfg: dict, ctx: Pat
         else:
             raise PatchError(f"unknown condition {name!r}")
     return True
+
+
+_PROGRAM_REF = re.compile(r"^\$\{(algo\.programs\.[^}]+)\}$")
+
+
+def expand_program_copies(cfg: dict) -> None:
+    """Write out every value under ``algo.programs`` that is only a reference to another part of
+    ``algo.programs`` (``stages: ${algo.programs.main.stages}``), so tricks see a copied program's steps like any
+    other's. Other interpolations are left for resolution."""
+    programs = cfg.get("algo", {}).get("programs")
+    if not isinstance(programs, dict):
+        return
+    for _ in range(16):  # a copy of a copy resolves in a few rounds
+        changed = False
+        for parts in list(iter_paths(programs, ["algo", "programs"])):
+            if not has_path(cfg, parts):
+                continue
+            value = get_path(cfg, parts)
+            m = _PROGRAM_REF.match(value) if isinstance(value, str) else None
+            if m is not None:
+                _set(cfg, parts, copy.deepcopy(get_path(cfg, _split(m.group(1)))))
+                changed = True
+        if not changed:
+            return
+    raise PatchError("algo.programs: references between programs do not resolve (a cycle?)")
+
+
+def check_applied(tricks: Mapping[str, Mapping[str, Any]], applied: Sequence[AppliedPatch]) -> list[str]:
+    """After both passes: an enabled trick that changed nothing is an error (a typo, the wrong algorithm, or no
+    program it suits). Returns one warning per patch that matched nothing, which may be intended (a trick whose
+    patches cover several kinds of program)."""
+    done = {(a.trick, a.index) for a in applied}
+    warnings = []
+    for name, trick in tricks.items():
+        patches = trick.get("patches", []) or []
+        if not any(a.trick == name for a in applied):
+            raise PatchError(
+                f"trick {name!r} changed nothing: no patch matched a path whose conditions hold "
+                "(see `hkrl check`; the trick may not suit this algorithm)"
+            )
+        for i, patch in enumerate(patches):
+            if (name, i) not in done:
+                warnings.append(f"trick {name!r} patch {i} (at {patch.get('at')!r}) matched nothing")
+    return warnings
 
 
 def apply_tricks(

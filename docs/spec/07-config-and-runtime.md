@@ -22,7 +22,7 @@ conf/
   run.yaml                  top-level: seeds, device, output dir, defaults list (plugins recorded, 09 §3.1)
   env/                      hk, atari, mock, replay
   scenario/                 per fight (window, HUD regions, reset machine, bindings, masks)
-  frame_source/             wgc, replay
+  env/frames/               mod (ModFrames, mod frame share), wgc (WgcFrames, window capture): env/frames=wgc
   input/                    xinput_pad, mod_socket, foreground_keyboard, null
   mod/                      helper-mod connection and feature flags (08)
   clock/                    realtime, step_locked, accelerated
@@ -85,17 +85,13 @@ class DataSource(Protocol):
 
 ## 4. Checkpointing
 
-A checkpoint contains: model, target networks, optimizers, AMP scaler, stateful steps (keyed by their config path, e.g. `algo.programs.main.stages.prepare.reward_norm`, so adding or removing a trick on resume loads everything else and reports what was missing or extra), counters, schedule position, RNG states, replay (see below), and the resolved config. **Replay in checkpoints.** A mutable ring buffer cannot be referenced, because it keeps being overwritten after the checkpoint. `buffer.checkpoint` selects one of:
+**Decision (2026-11-18):** checkpoints are an event hook, `hooks.checkpoint` (06 §6), and resume assumes the config is unchanged.
 
-| Mode | Behaviour |
-|---|---|
-| `snapshot` (default) | Storage contents plus writer and sampler state are copied into the checkpoint at a consistent point (collection paused). For memmap storages the files are copied; cost scales with buffer size |
-| `rebuild` | Nothing is stored; on resume the buffer is refilled from the run's episode files (03 §4) through the dataset path, newest first, up to capacity. Priorities restart from the default |
-| `none` | Resume with empty replay |
-
-**Compatibility on resume.** Checkpoints and episode files carry a data fingerprint: record spec (`to_dict`), codec and its config, obs pipeline config, clock mode. On resume the fingerprint is compared with the new config. Changes to learning steps are compatible. Changes to reward functions or re-runnable signal sources are compatible for programs that relabel at sample time (`RewardFromSignals` in `prepare`); a program that reads the stored online `reward` gets a resume warning naming it, because old records keep the old reward. Changes to the codec, the record spec or the obs pipeline make stored replay incompatible: resume fails unless `resume.replay` is `drop` or `rebuild` (rebuild works only if the codec can `encode` the stored inputs, 02 §4, and the obs change can be computed from the stored observations).
-
-Resume must reproduce schedule position and counters exactly; the game itself is not deterministic, so trajectories will differ. All checkpoints carry `schema_version`.
+- **When.** Every `every` of a run-wide counter, default `{updates: 1000}` (all programs' learner updates, the usual deep-learning practice; also `updates.<program>`, `env_steps`, `episodes`, `wall_s`; `phase.*` is refused, it restarts every phase), checked after each update; at the end of the run; and when it fails (`run_failed`: an error or Ctrl+C). The newest `keep` (default 3) by update count are kept. Without a run directory (library use) nothing is saved.
+- **What.** `<run dir>/checkpoints/ckpt-<updates>.pt`: model, target networks, optimizers, stateful steps (by program and step name), counters (schedule position and wall time included), the driver's progress in the current phase (its episodes so far and the fractional updates a replay ratio carries), the learner's weights version (versions keep counting across a resume), RNG states (torch, CUDA, the actor's; the algorithm's own, such as update loops' and learning steps', are in its state). There is no format version or compatibility handling: a checkpoint is read by the code that wrote it. The newest checkpoint also has `ckpt-<updates>.replay.pt` with every replay buffer's storage, writer and sampler state (saved after an update or when the run stops, never mid-write); older checkpoints keep only the learner, so a run holds one replay copy on disk. `replay: false` saves only the learner.
+- **Frozen config.** `hkrl train` writes the composed config to `<run dir>/config.yaml` before it starts. `hkrl resume <run dir>` builds from that file, loads the newest checkpoint (the only one with the replay, so a run resumes only from it; older ones serve `hkrl eval`) and continues the schedule inside the saved phase, in the same run directory: the phase's `on_enter` actions do not run again, and its summary (e.g. `eval/return_mean`) covers its episodes from before and after the resume. An episode in progress at the save is not resumed; the next one starts fresh. Nor is an on-policy rollout in progress (`Algorithm.after_load`, 05 §5): PPO collects a fresh rollout. There are no compatibility checks: the config and the code are assumed unchanged. A deliberate change (a bug fix) is made by editing `config.yaml` by hand.
+- **Evaluation.** `hkrl eval <run dir> [checkpoint]` loads a checkpoint's learner (not its replay) and plays only the schedule's evaluation phases (`collect.mode: eval`), without learning; results go to `<run dir>/eval-<checkpoint>/`.
+- The game is not deterministic, so resumed trajectories differ; counters and schedule position are exact. Checkpoints need the `SyncDriver` (the `AsyncDriver`'s learner state lives in its own process); the hook refuses to build otherwise.
 
 ## 5. Testing strategy
 

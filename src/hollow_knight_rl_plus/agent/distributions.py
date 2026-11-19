@@ -26,6 +26,7 @@ from torch import Tensor
 from ..core import keys as K
 from ..core.keys import Key, NormKey, as_key, key_str
 from ..core.specs import Bounded, Categorical, Composite
+from ..ops.masks import legal_only
 
 
 class CategoricalDist:
@@ -39,9 +40,7 @@ class CategoricalDist:
 
     def __init__(self, logits: Tensor, legal: Tensor | None = None) -> None:
         if legal is not None:
-            if legal.shape[-1] != logits.shape[-1]:
-                raise ValueError(f"mask/action has {legal.shape[-1]} entries for {logits.shape[-1]} actions")
-            logits = logits.masked_fill(~legal.bool(), torch.finfo(logits.dtype).min)
+            logits = legal_only(logits, legal, torch.finfo(logits.dtype).min)
         self.log_probs = logits.log_softmax(-1)
 
     def sample(self, generator: torch.Generator | None = None) -> Tensor:
@@ -93,7 +92,9 @@ class BetaDist:
             z = self.base.sample()
         else:  # torch.distributions has no generator argument: draw a seed from it, sample under that seed
             seed = int(torch.randint(0, 2**62, (), generator=generator))
-            with torch.random.fork_rng(devices=[]):
+            # manual_seed also seeds every CUDA device: fork those too, so acting leaves the learner's RNG alone
+            cuda = list(range(torch.cuda.device_count())) if torch.cuda.is_initialized() else []
+            with torch.random.fork_rng(devices=cuda):
                 torch.manual_seed(seed)
                 z = self.base.sample()
         return torch.where(self.free, self.low + z * self.width, self.low.expand_as(z))
@@ -239,13 +240,12 @@ def _field(spec: Composite, name: str, cls: type, policy: str):
 
 class CategoricalPolicy(Policy):
     """One categorical field from ``logits_key`` (``[..., n]``, or ``[..., branches, n]`` as a conditional
-    field). ``mask_key`` restricts it to legal actions when the batch has it (``None``: never)."""
+    field), over every action: a mask in the batch is ignored (``MaskedCategoricalPolicy`` applies one)."""
 
-    def __init__(self, logits_key: Key = "pred/logits", field: str = "index", mask_key: Key | None = "mask/action"):
-        self.logits_key, self.mask_key = as_key(logits_key), as_key(mask_key) if mask_key is not None else None
+    def __init__(self, logits_key: Key = "pred/logits", field: str = "index"):
+        self.logits_key = as_key(logits_key)
         self.fields = (field,)
         self.requires = (self.logits_key,)
-        self.optional = (self.mask_key,) if self.mask_key is not None else ()
         self.n: int | None = None
 
     def bind(self, action_spec: Composite) -> None:
@@ -261,8 +261,26 @@ class CategoricalPolicy(Policy):
             )
 
     def field_dist(self, td: TensorDict) -> CategoricalDist:
-        mask = td.get(self.mask_key, None) if self.mask_key is not None else None
-        return CategoricalDist(td.get(self.logits_key), mask)
+        return CategoricalDist(td.get(self.logits_key))
+
+
+class MaskedCategoricalPolicy(CategoricalPolicy):
+    """``CategoricalPolicy`` over legal actions only: ``mask_key`` (the env's ``mask/action``) must be present;
+    illegal actions get no probability."""
+
+    def __init__(self, logits_key: Key = "pred/logits", field: str = "index", mask_key: Key = "mask/action"):
+        super().__init__(logits_key, field)
+        self.mask_key = as_key(mask_key)
+        self.requires = (self.logits_key, self.mask_key)
+
+    def check(self, available: Composite) -> None:
+        super().check(available)
+        mask = available[self.mask_key]
+        if not mask.shape or mask.shape[-1] != self.n:
+            raise ValueError(f"{key_str(self.mask_key)} has shape {tuple(mask.shape)}; expected [..., {self.n}]")
+
+    def field_dist(self, td: TensorDict) -> CategoricalDist:
+        return CategoricalDist(td.get(self.logits_key), td.get(self.mask_key))
 
 
 class BetaPolicy(Policy):
@@ -321,7 +339,7 @@ class CompositePolicy(Policy):
         for f, sel in self.conditional.items():
             if f not in self.parts or sel not in self.parts or sel in self.conditional:
                 raise ValueError(f"CompositePolicy: conditional {f} -> {sel} must name two fields, not chained")
-            if not isinstance(self.parts[sel], CategoricalPolicy):
+            if not isinstance(self.parts[sel], CategoricalPolicy):  # masked ones too
                 raise TypeError(f"CompositePolicy: the selector field {sel!r} must use CategoricalPolicy")
         self.fields = tuple(self.parts)
         self.requires = tuple(dict.fromkeys(k for p in self.parts.values() for k in p.requires))

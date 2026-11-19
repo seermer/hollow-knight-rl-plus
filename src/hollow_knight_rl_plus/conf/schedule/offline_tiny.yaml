@@ -2,7 +2,7 @@
 # then one evaluation episode.
 phases:
   - name: offline
-    until: {updates.main: 20}
+    until: {updates: 20}
     learn: {trigger: now, per_trigger: 10}
   - name: eval
     until: {phase.episodes: 1}

@@ -6,57 +6,91 @@ from collections.abc import Sequence
 
 import torch
 from tensordict import TensorDict
+from torch import Tensor
 
 from ..core import keys as K
 from ..core.keys import Key, NormKey, as_key, key_str, loss_mask_key
 from ..core.learning import LearnerContext, ModelInfo, Step, requirements
 from ..core.specs import Binary, Bounded, Composite, Unbounded
 from ..ops.distributional import project_categorical
+from ..ops.masks import legal_only
 from ..ops.returns import gae, gather_time
 from .forward import run_on_positions, unroll
+
+
+class Argmax:
+    """How a value target picks its next action ``a*`` from Q-values: the argmax over every action, as in DQN and
+    Rainbow. ``reads`` are the record keys it needs at the bootstrap record (none)."""
+
+    reads: tuple[NormKey, ...] = ()
+
+    def __call__(self, q: Tensor, at_bootstrap: TensorDict) -> Tensor:
+        return q.argmax(-1)
+
+
+class MaskedArgmax(Argmax):
+    """The argmax over the actions ``mask_key`` marks legal at the bootstrap record (the env's ``mask/action``,
+    which must be present)."""
+
+    def __init__(self, mask_key: Key = "mask/action") -> None:
+        self.mask_key = as_key(mask_key)
+        self.reads = (self.mask_key,)
+
+    def __call__(self, q: Tensor, at_bootstrap: TensorDict) -> Tensor:
+        return legal_only(q, at_bootstrap.get(self.mask_key)).argmax(-1)
 
 
 class CategoricalTarget(Step):
     """C51 target ``Φ(r + γᵐ Z(obs[t+m], a*))`` from the ``bootstrap/*`` keys (01 §4.2).
 
-    ``a*`` is the greedy action of the target network, or of the online network with
-    ``double=True``. Reads ``obs_key`` at ``t + bootstrap/offset``; its reach is taken from
-    the bound of the ``bootstrap/offset`` spec. The support comes from the head's output spec.
+    ``a*`` comes from Q-values of the target network, or of the online network with ``double=True``, through
+    ``next_action`` (default ``Argmax``: every action; ``MaskedArgmax``: legal ones). Reads the modules' inputs
+    (every key they declare, e.g. pixels and a second field) and what ``next_action`` reads at ``t + bootstrap/offset``; the reach is taken from the bound of the
+    ``bootstrap/offset`` spec. The support comes from the head's output spec.
     """
 
     def __init__(
         self,
         modules: Sequence[str] = ("encoder", "q_head"),
         double: bool = True,
-        obs_key: Key = K.PIXELS,
         logits_key: Key = "pred/q_logits",
         q_key: Key = "pred/q",
         out_key: Key = "target/probs",
         sequence: bool = False,
+        next_action: Argmax | None = None,
     ) -> None:
         self.net = tuple(modules)
         self.double = double
         self.sequence = sequence  # recurrent modules: unroll over the window, then read t + offset
-        self.obs_key, self.logits_key, self.q_key, self.out_key = map(as_key, (obs_key, logits_key, q_key, out_key))
-        self.requires = requirements(self.obs_key, K.BOOTSTRAP_REWARD, K.BOOTSTRAP_DISCOUNT, K.BOOTSTRAP_OFFSET)
-        self.optional = requirements(K.MASK_ACTION)  # greedy action at the bootstrap record is a legal one
+        self.next_action = next_action if next_action is not None else Argmax()
+        self.logits_key, self.q_key, self.out_key = map(as_key, (logits_key, q_key, out_key))
+        self.inputs: tuple[NormKey, ...] = ()  # the modules' inputs, set by bind
+        self.requires = requirements(
+            K.BOOTSTRAP_REWARD, K.BOOTSTRAP_DISCOUNT, K.BOOTSTRAP_OFFSET, *self.next_action.reads
+        )
         self.provides = (self.out_key,)
         self.target_modules = self.net
         self.modules = self.net if double else ()
 
     def bind(self, model: ModelInfo) -> None:
-        if self.sequence:  # the unroll reads every input of the modules, plus the episode structure
-            inputs, _ = model.io(self.net)
+        inputs, _ = model.io(self.net)
+        self.inputs = tuple(inputs)
+        if not self.sequence:
+            self.requires = requirements(
+                *self.inputs, K.BOOTSTRAP_REWARD, K.BOOTSTRAP_DISCOUNT, K.BOOTSTRAP_OFFSET, *self.next_action.reads
+            )
+        else:  # the unroll reads every input of the modules, plus the episode structure
             self.requires = {
                 **requirements(K.BOOTSTRAP_REWARD, K.BOOTSTRAP_DISCOUNT, K.BOOTSTRAP_OFFSET),
                 **{k: None for k in inputs},
+                **requirements(*self.next_action.reads),
                 K.IS_INIT: None,
                 K.MASK_OBSERVED: None,
             }
 
     def reach_of(self, key: NormKey, available: Composite) -> tuple[int, int]:
         sequence_input = self.sequence and key not in (K.BOOTSTRAP_REWARD, K.BOOTSTRAP_DISCOUNT, K.BOOTSTRAP_OFFSET)
-        if key not in (self.obs_key, K.MASK_ACTION) and not sequence_input:
+        if key not in self.inputs and key not in self.next_action.reads and not sequence_input:
             return 0, 0
         offset = available[K.BOOTSTRAP_OFFSET]
         if not isinstance(offset, Bounded):
@@ -86,8 +120,8 @@ class CategoricalTarget(Step):
             source = unroll(ctx.model, batch, self.net) if self.double else target
             q = gather_time(source.get(self.q_key), offset)
         else:
-            nxt = TensorDict({self.obs_key: gather_time(batch.get(self.obs_key), offset)}, batch_size=batch.batch_size)
-            keys = (self.obs_key,)
+            nxt = TensorDict({k: gather_time(batch.get(k), offset) for k in self.inputs}, batch_size=batch.batch_size)
+            keys = self.inputs
             target = run_on_positions(nxt, ctx, keys, lambda td: ctx.targets.run(td, self.net), "trained")
             logits = target.get(self.logits_key)
             if self.double:
@@ -95,10 +129,10 @@ class CategoricalTarget(Step):
                 q = online.get(self.q_key)
             else:
                 q = target.get(self.q_key)
-        legal = batch.get(K.MASK_ACTION, None)
-        if legal is not None:  # the bootstrap record's legal actions
-            q = q.masked_fill(~gather_time(legal.bool(), offset), float("-inf"))
-        greedy = q.argmax(-1)
+        at_bootstrap = TensorDict(
+            {k: gather_time(batch.get(k), offset) for k in self.next_action.reads}, batch_size=batch.batch_size
+        )
+        greedy = self.next_action(q, at_bootstrap)
         probs = logits.softmax(-1).gather(-2, greedy[..., None, None].expand(*greedy.shape, 1, logits.shape[-1]))
         projected = project_categorical(
             probs.squeeze(-2),

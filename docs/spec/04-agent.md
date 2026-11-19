@@ -79,14 +79,14 @@ class ActionSelector(Protocol):
 
 `ActorContext` holds counters (for schedules like ε decay), the RNG, the action spec, and the current mask.
 
-Selectors declare `optional` inputs like steps do (05 §2); the built-in ones read `mask/action` when the env provides it. The acting path is planned over **every selector the run uses** (the actor's default and each phase's override), so the actor's history keeps their inputs and the privilege check (01 §5 step 6) covers them; switching to a selector whose inputs were not planned is refused.
+Selectors declare `optional` inputs like steps do (05 §2). **Masks are applied only by parts that say so** (decided 2026-11-18): `Greedy`, `EpsilonGreedy`, `Uniform` and `Sample` ignore `mask/action`, as in the original Rainbow; their masked versions `MaskedGreedy`, `MaskedEpsilonGreedy`, `MaskedUniform` and `MaskedSample` (whose default policy is `MaskedCategoricalPolicy`) require it, so a run without a mask fails to build rather than silently acting unmasked. Learning has its own masked parts (`MaskedArgmax` as a target's `next_action`, 05 §8); acting and learning are chosen separately and may differ on purpose. The acting path is planned over **every selector the run uses** (the actor's default and each phase's override), so the actor's history keeps their inputs and the privilege check (01 §5 step 6) covers them; switching to a selector whose inputs were not planned is refused.
 
 | Selector | Notes | Phase |
 |---|---|---|
 | `Greedy` | argmax over Q or distribution mode | v1 |
 | `EpsilonGreedy(schedule)` | `schedule` is a `ScalarSchedule` over counters | v1 |
 | `Sample` | samples the distribution; writes `behavior/log_prob`, `behavior/dist/*` | v1 |
-| `Masked(inner)` | applies `mask/action` before the inner selector | v1 |
+| `MaskedGreedy`, `MaskedEpsilonGreedy`, `MaskedUniform`, `MaskedSample` | the same over the legal actions of `mask/action` (the codec's mask, 02 §4), which must be present | v1 |
 | `Boltzmann`, `NoisyNet` resampling | — | later |
 | `PerField({field: selector})` | composite actions with a different rule per field; `Sample` over a `CompositePolicy` covers hybrid policies (M4) | later |
 | `Planner(model, search)` | MCTS / MPC over a world model | later (model-based) |
@@ -100,7 +100,7 @@ Scalar schedules (`ScalarSchedule`: `Constant`, `Linear`, `Cosine`, `Piecewise`,
 Learning-time `prepare` steps (frame stacking, normalisation, last-action features) must also run when acting, with identical semantics, or the policy sees different inputs in the two places. The actor therefore runs the **same `Step` classes** over a short history:
 
 - `ActorHistory` keeps the last `W` step records (`W = past + 1`, with `past` derived from the acting steps' `context` exactly as in 01 §5) and presents them as a `[1, W]` window, with `is_init` respected exactly as samplers do. Acting steps must have `lookahead = 0`; a step needing the future cannot be marked `acting`.
-- `actor.prepare: {name: Step}` lists the acting-time steps. By default the builder copies every `prepare` step of the main program that is marked `acting: true` (e.g. `StackFrames`, but not `RewardFromSignals` or `RandomShift`), so a preset states them once. Tricks may add acting-only steps.
+- `actor.prepare: {name: Step}` lists the acting-time steps: every `prepare` step marked `acting: true` in **every program** (e.g. `StackFrames`, but not `RewardFromSignals` or `RandomShift`), so a preset states them once. A step written in two programs (the same type and config, with no state of its own) runs once. Two different acting steps writing the same key fail the build, naming both: the actor can build one version of a key, so one program would learn from inputs the actor never makes; write different keys or make them the same. A name two programs use for different keys is qualified as `<program>.<step>`. Tricks may add acting-only steps.
 - Steps used here may not read privileged keys (01 §5 step 6).
 
 ```

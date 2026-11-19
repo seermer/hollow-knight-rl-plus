@@ -94,8 +94,8 @@ class AnchorSampler:
         anchors = self.tree.sample(n, generator)
         if not self.prioritized:
             return anchors, torch.ones(n, dtype=torch.float32)
-        prob = self.tree.get(anchors) / self.tree.total()
-        w = (self.num_eligible() * prob) ** (-self.beta_at(counters))
+        # (N·P(i))^-β / max: N and the total priority are the same for the whole batch and cancel
+        w = self.tree.get(anchors) ** (-self.beta_at(counters))
         return anchors, (w / w.max()).to(torch.float32)
 
     def clear(self) -> None:
@@ -127,7 +127,7 @@ class ReplayBuffer:
     def __init__(
         self,
         spec: Composite,
-        capacity: int,
+        capacity: int = 100_000,
         storage: Storage | Literal["memory", "memmap"] = "memory",
         sampler: AnchorSampler | None = None,
         seed: int | None = None,
@@ -268,7 +268,7 @@ class ReplayBuffer:
 
     def load_state_dict(self, sd: dict) -> None:
         self._cursor, self._size = sd["cursor"], sd["size"]
-        self._since_clear = sd.get("since_clear", sd["size"])
+        self._since_clear = sd["since_clear"]
         self._episode.copy_(sd["episode"])
         self._t.copy_(sd["t"])
         self.storage.load_state_dict(sd["storage"])

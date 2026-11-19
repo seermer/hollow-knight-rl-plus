@@ -1,6 +1,8 @@
 """``AsyncDriver`` (06 §5): the learner in its own process, talking to the collector only through sinks, weights
 and counters."""
 
+import time
+
 import pytest
 
 from hollow_knight_rl_plus import plugins
@@ -81,3 +83,44 @@ def test_a_budget_counts_per_program_as_in_the_sync_driver():
     for b in (sync, async_):
         b.runner.run(b.schedule)
     assert sync.runner.counters.updates == async_.runner.counters.updates == {"world_model": 6, "behavior": 6}
+
+
+def test_an_unbounded_continuous_phase_ends_at_its_boundary():
+    b = build("buffer.capacity=5000")
+    schedule = [
+        Phase("warmup", {"env_steps": 200}, CollectSpec(selector=Uniform(), target=CollectTarget(steps=50))),
+        Phase(
+            "train", {"env_steps": 400}, CollectSpec(target=CollectTarget(steps=50)), LearnSpec(trigger="continuous")
+        ),
+    ]
+    b.runner.run(schedule)  # used to wait for the learner forever (its budget is unlimited)
+    assert b.runner.counters.env_steps >= 400
+
+
+def test_weights_arrive_with_the_acting_step_state_of_their_publish():
+    import torch
+
+    model = torch.nn.Module()
+    model.blocks = torch.nn.ModuleDict({"enc": torch.nn.Linear(2, 2)})
+    sync = SharedWeightSync(model, ["enc"])
+    count = torch.zeros(1)
+    sync.publish(model, 0, {"norm": {"n": count}})
+    count += 1  # the learner keeps updating its own state in place
+    sync.publish(model, 1, {"norm": {"n": count}})
+    count += 1
+    packet = None
+    for _ in range(1000):  # never blocks: None until the version's state has arrived
+        packet = packet or sync.poll()
+        if packet is not None:
+            break
+        time.sleep(0.001)
+    assert packet is not None and packet.version == 1 and packet.steps["norm"]["n"].item() == 1.0
+    count += 1
+    assert packet.steps["norm"]["n"].item() == 1.0  # a delivered packet is a snapshot
+    assert sync.poll() is None
+    sync.publish(model, 2, {})
+    for _ in range(1000):
+        if (later := sync.poll()) is not None:
+            break
+        time.sleep(0.001)
+    assert later.version == 2 and later.steps == {}  # exactly that publish's state

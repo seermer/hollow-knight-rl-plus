@@ -8,6 +8,10 @@ a step's observation really was the step's last one (no newer frame arrives afte
 
 from __future__ import annotations
 
+import hollow_knight_rl_plus  # noqa: F401  first: sets OMP_WAIT_POLICY before torch loads
+
+# isort: split
+
 import argparse
 import json
 import statistics

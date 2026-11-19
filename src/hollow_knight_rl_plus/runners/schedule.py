@@ -10,6 +10,9 @@ from ..agent.selectors import ActionSelector
 from ..core.conditions import Condition
 from .collector import CollectTarget
 
+#: Learn triggers (06 §4); which ones a driver runs is the driver's to check.
+TRIGGERS = frozenset({"episode_end", "every_k_steps", "continuous", "now"})
+
 
 @dataclass
 class CollectSpec:
@@ -18,6 +21,10 @@ class CollectSpec:
     target: CollectTarget = field(default_factory=lambda: CollectTarget(episodes=1))  # per collect call
     sinks: Sequence[str] | Literal["all"] = "all"
     tags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("train", "eval"):
+            raise ValueError(f"unknown collect.mode {self.mode!r}; known: ['eval', 'train']")
 
 
 @dataclass
@@ -28,6 +35,10 @@ class LearnSpec:
     trigger: Literal["episode_end", "every_k_steps", "continuous", "now"] = "episode_end"
     max_wall_s: float | None = None
     when: Mapping[str, Any] | Condition | None = None  # gate checked at each trigger
+
+    def __post_init__(self) -> None:
+        if self.trigger not in TRIGGERS:
+            raise ValueError(f"unknown learn.trigger {self.trigger!r}; known: {sorted(TRIGGERS)}")
 
 
 @dataclass

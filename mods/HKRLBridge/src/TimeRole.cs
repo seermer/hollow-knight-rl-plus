@@ -31,6 +31,7 @@ namespace HKRLBridge
         private static int _savedVsync;
 
         internal static bool StepLocked => _mode == Mode.StepLocked;
+        internal static int Budget => _budget;
 
         /// <summary>
         /// Clock of input timelines: game time at 1x. With a fixed frame delta (step_locked, accelerated) it
@@ -151,10 +152,13 @@ namespace HKRLBridge
                 Application.targetFrameRate = _acceleratedFps;
             }
             if (_mode != Mode.StepLocked) return;
-            if (Application.targetFrameRate != -1 || QualitySettings.vSyncCount != 0)
+            // uncapped while stepping; a soft pause (park, max_block_s, recovery) renders at the realtime rate
+            // instead, so a parked game does not take the GPU from the learner with 1000+ frames per second
+            int fps = _softPause != null ? (Bridge.Opt.RealtimeFps > 0 ? Bridge.Opt.RealtimeFps : 60) : -1;
+            if (Application.targetFrameRate != fps || QualitySettings.vSyncCount != 0)
             {
                 QualitySettings.vSyncCount = 0;
-                Application.targetFrameRate = -1;
+                Application.targetFrameRate = fps;
             }
             if (_budget > 0) { _budget--; return; }
             if (_pendingStep != null)
@@ -167,8 +171,10 @@ namespace HKRLBridge
             double start = Server.Qpc();
             while (true)
             {
-                Bridge.HandleAll(Bridge.Server.Drain(waitMs: 2));
+                // a pending async frame readback is polled without waiting (a 2 ms wait can last a whole timer tick)
+                Bridge.HandleAll(Bridge.Server.Drain(waitMs: FrameShare.Pending ? 0 : 2));
                 InputRole.StartPending();   // consumed by the frame waiting here; ack now, not after the wait
+                FrameShare.Poll();          // async readbacks of the step's last frame finish while the game is held
                 if (_mode != Mode.StepLocked) return;
                 if (_budget > 0) { _budget--; return; }
                 if (_softPause != null) return;

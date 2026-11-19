@@ -11,7 +11,9 @@ import json
 import logging
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
@@ -21,10 +23,9 @@ from ..core.events import EventBus
 from ..core.patches import PatchError
 from ..core.pipeline import PipelineError
 from ..core.registry import RegistryError
-from ..runners.build import Build, BuildError, build_run
+from ..runners.build import Build, BuildError, build_hooks, build_run
 from ..runners.driver import ScheduleError
 from ..runtime import acceptance
-from ..runtime.logging import MetricsLogger
 
 CONFIG_MODULE = "hollow_knight_rl_plus.conf"
 CONFIG_NAME = "run"
@@ -34,7 +35,9 @@ commands:
   train   build and run a schedule
   check   compose, patch and validate a config without running it
   record  record demonstrations: you play, episodes go to <run dir>/episodes (03 §6)
-  list    list registered components by group
+  resume  resume <run dir>: continue a run from its newest checkpoint
+  eval    eval <run dir> [checkpoint]: play the evaluation phases with a checkpoint, no learning
+  list    list registered components, presets and tricks
 """
 
 log = logging.getLogger("hkrl")
@@ -83,18 +86,7 @@ def summary(build: Build) -> str:
     if build.patches:
         lines.append("applied patches:")
         lines += [f"  {p.trick}[{p.index}] {p.op} {p.path}" for p in build.patches]
-    for name, runner in build.algorithm.runners.items():
-        plan = runner.plan
-        lay = plan.layout
-        lines.append(
-            f"program {name}: window T={lay.window} (past={lay.past}, trained={lay.trained}, future={lay.future})"
-        )
-        for stage in plan.stage_order:
-            steps = plan.stages.get(stage)
-            if steps is None:
-                lines.append(f"  {stage}: {type(runner.program.optimize).__name__}")
-            else:
-                lines.append(f"  {stage}: " + ", ".join(f"{s.name} ({type(s).__name__})" for s in steps))
+    lines += build.algorithm.describe()
     actor = build.runner.collector.actor
     lines.append(
         f"actor: history W={actor.plan.history}, steps {[s.name for s in actor.plan.steps]}, "
@@ -113,22 +105,85 @@ def check(cfg: DictConfig) -> Build:
 
 
 def train(cfg: DictConfig, output_dir: str | Path | None = None) -> dict:
+    """Build and run the schedule. With a run directory, the composed config is frozen there as ``config.yaml``
+    first (what ``resume`` and ``eval`` read), and the ``checkpoint`` hook saves into it (07 §4)."""
     cfg = _prepare(cfg)
     out = Path(output_dir) if output_dir is not None else None
-    every = float(cfg.run.get("log_every_s", 30))
-    hooks: dict = {"log": MetricsLogger(out / "metrics.csv" if out else None, every_s=every, echo=log.info)}
-    if out is not None and cfg.run.get("tensorboard", True):
-        try:
-            from ..runtime.tensorboard import TensorBoardLogger
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "config.yaml").write_text(OmegaConf.to_yaml(cfg))
+    return _run(cfg, out)
 
-            hooks["tensorboard"] = TensorBoardLogger(out / "tb")
-            log.info("live dashboard: tensorboard --logdir %s", out.parent.parent)
-        except ImportError:
-            log.warning("tensorboard is not installed (uv sync --extra tb); no live dashboard")
-    events = EventBus(hooks)
+
+def resume(run_dir: str | Path) -> dict:
+    """Continue a run from its newest checkpoint, with the run's frozen ``config.yaml``, in the same run
+    directory: the schedule goes on where it stopped (07 §4). Only the newest has the replay, so only it resumes."""
+    from ..runners.checkpoint import checkpoints
+
+    out = Path(run_dir)
+    cfg = _frozen(out)
+    path = (checkpoints(out) or [None])[-1]
+    if path is None:
+        raise BuildError(f"{out} has no checkpoints to resume from")
+    return _run(cfg, out, resume_from=path)
+
+
+def evaluate(run_dir: str | Path, checkpoint: str | Path | None = None, output_dir: str | Path | None = None) -> dict:
+    """Play the schedule's evaluation phases (``collect.mode: eval``) with a checkpoint's learner, without
+    learning (09 §4). Results go to ``output_dir`` (default ``<run dir>/eval-<checkpoint>``)."""
+    from ..runners.checkpoint import Checkpoint, checkpoints, load
+
+    run = Path(run_dir)
+    cfg = _frozen(run)
+    path = Path(checkpoint) if checkpoint is not None else (checkpoints(run) or [None])[-1]
+    if path is None:
+        raise BuildError(f"{run} has no checkpoints to evaluate")
+    out = Path(output_dir) if output_dir is not None else run / f"eval-{path.stem}"
+    out.mkdir(parents=True, exist_ok=True)
+    events = EventBus()
+    build = build_run(cfg, plugins.registry(), events=events, output_dir=str(out))
+    phases = [replace(p, learn=None) for p in build.schedule if p.collect is not None and p.collect.mode == "eval"]
+    if not phases:
+        raise BuildError("the schedule has no evaluation phase (collect.mode: eval)")
+    load(build, path, replay=False)
+    hooks = build_hooks(cfg, plugins.registry(), str(out), run=build)
+    events.hooks.update({n: h for n, h in hooks.items() if not isinstance(h, Checkpoint)})  # nothing is learned
+    report = build.runner.run(phases)
+    result = {"checkpoint": str(path), "metrics": report.metrics, "wall_s": report.wall_s}
+    (out / "result.json").write_text(json.dumps(result, indent=2))
+    return result
+
+
+def _frozen(run_dir: Path) -> DictConfig:
+    """A run's frozen config, with the plugin modules it was trained with loaded again."""
+    path = run_dir / "config.yaml"
+    if not path.exists():
+        raise BuildError(f"{run_dir} has no config.yaml (written when `hkrl train` starts)")
+    cfg = OmegaConf.load(path)
+    assert isinstance(cfg, DictConfig)
+    names = [p["name"] for p in cfg.run.get("plugins", []) or [] if p.get("source") == "module"]
+    plugins.load([n for n in names if n != "builtin"])
+    cfg.run.plugins = plugins.loaded()
+    return cfg
+
+
+def _run(cfg: DictConfig, out: Path | None, resume_from: Path | None = None) -> dict:
+    events = EventBus()
     build = build_run(cfg, plugins.registry(), events=events, output_dir=str(out) if out else None)
+    if resume_from is not None:
+        from ..runners.checkpoint import load
+
+        load(build, resume_from)
+        c = build.runner.counters
+        log.info("resuming %s: phase %s, env steps %d, updates %s", resume_from, c.phase, c.env_steps, c.updates)
+    events.hooks.update(build_hooks(cfg, plugins.registry(), str(out) if out else None, run=build))
+    from ..runtime.tensorboard import TensorBoardLogger
+
+    for hook in events.hooks.values():
+        if isinstance(hook, TensorBoardLogger) and hook.log_dir is not None:
+            log.info("live dashboard: tensorboard --logdir %s", hook.log_dir.parent.parent.parent)
     log.info("\n%s", summary(build))
-    report = build.runner.run(build.schedule)
+    report = build.runner.run(build.schedule, resume=resume_from is not None)
     result: dict = {"metrics": report.metrics, "wall_s": report.wall_s}
     checks = (cfg.get("acceptance") or {}).get("checks") or {}
     if checks:
@@ -197,6 +252,28 @@ def _list() -> None:
         for e in reg.in_group(group):
             provides = f"  provides {['/'.join(k) for k in e.provides]}" if e.provides else ""
             print(f"  {e.name:22s} {e.path}{provides}")
+    for group, names in config_options(reg.config_dirs).items():
+        print(f"{group} (config):")
+        for name in names:
+            print(f"  {name}")
+
+
+def config_options(config_dirs: Sequence[str]) -> dict[str, list[str]]:
+    """Presets and tricks by config group (``algo``, ``env``, ``trick``, …) across the config directories
+    (``pkg://`` and ``file://``), as ``hkrl list`` prints them."""
+    from importlib.resources import files
+
+    out: dict[str, set[str]] = {}
+    for d in config_dirs:
+        if d.startswith("pkg://"):
+            root: Any = files(d.removeprefix("pkg://"))
+        else:
+            root = Path(d.removeprefix("file://"))
+        for group in root.iterdir():
+            if group.is_dir() and not group.name.startswith(("_", ".")):
+                names = {f.name.removesuffix(".yaml") for f in group.iterdir() if f.name.endswith(".yaml")}
+                out.setdefault(group.name, set()).update(names)
+    return {g: sorted(n) for g, n in sorted(out.items())}
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -212,6 +289,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     command, *overrides = args
     if command == "list":
         _list()
+        return
+    if command in ("resume", "eval"):
+        if not 1 <= len(overrides) <= (1 if command == "resume" else 2):
+            sys.exit(f"usage: hkrl {command} <run dir>" + ("" if command == "resume" else " [checkpoint]"))
+        logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(name)s][%(levelname)s] - %(message)s")
+        try:
+            result = (resume if command == "resume" else evaluate)(*overrides)
+        except CONFIG_ERRORS as e:
+            sys.exit(f"error: {e}")
+        print(json.dumps(result["metrics"], indent=2))
         return
     apps = {"train": _train_app, "check": _check_app, "record": _record_app}
     if command not in apps:

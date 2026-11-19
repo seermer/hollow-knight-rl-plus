@@ -61,7 +61,7 @@ Every row is a slot: an interface, a config group or path, and the implementatio
 
 | Layer | Slot (config path) | Interface | v1 implementations | Later, no contract change |
 |---|---|---|---|---|
-| Env | `env.frame_source` | `FrameSource` | WGC window capture, recorded-episode replay | DXGI, mss |
+| Env | `env.frames` | `HKFrames` → `FrameSource` | frames shared by the helper mod (default), WGC window capture, recorded-episode replay | DXGI, mss |
 | Env | `env.feeds.<name>` | `Feed` | mod snapshot, clock, sent input | audio, any new raw channel |
 | Env | `env.hooks.<name>` | `EnvHook` | native-resolution video | debug overlays, live dashboards |
 | Env | `env.input` | `InputSink` | `XInputPadSink`, `ModSocketSink`, `NullSink`, `ForegroundKeyboardSink` (opt-in) | others |
@@ -113,7 +113,7 @@ The two features the user explicitly deferred, and the three capability families
 General rules:
 
 - Interfaces are `typing.Protocol`s. New optional behaviour is added as an optional method with a default in a mixin or a capability flag, never by changing an existing signature.
-- Every persisted format (episode files, checkpoints, datasets) carries a `schema_version`; readers handle older versions or fail with an explicit message.
+- Episode files and datasets carry a `schema_version`; readers handle older versions or fail with an explicit message. Checkpoints do not: they are read by the code that wrote them (07 §4).
 - Key names are part of the public contract (01-data-contract). Renaming one requires an alias period.
 
 ## 5. Package layout
@@ -138,19 +138,7 @@ None at the framework level. Remaining unknowns are empirical and belong to M0 (
 
 Open, to re-discuss once the M3 implementation is finished:
 
-- **Observations from the mod instead of screen capture** (raised 2026-11-18). The helper mod would copy the finished frame, HUD included (e.g. `ScreenCapture.CaptureScreenshotIntoRenderTexture`). It would then downscale it on the GPU and read it back without stalling (`AsyncGPUReadback`). It would hand the result to Python through shared memory, tagged with its game frame number. This would be one more `FrameSource` implementation, so no contract changes. Expected gains are mainly reliability:
-  - exact frame identity (no frame marker, no catch-up misses at reset);
-  - no dependence on window visibility (minimising stops WGC capture today);
-  - far less data moved per frame;
-  - slightly lower latency in realtime evaluation.
-
-  Speed gains are unclear, because M2 was learner-bound and the env's pace is set mostly by the game's own frames and vsync. Profile one step-locked episode first, to see what share of step time capture takes.
-
-  Costs and risks:
-  - more mod complexity (GPU readback under Unity 6 and BepInEx, a versioned shared-memory protocol, recovery);
-  - the image must match what the player sees, including HUD and post-processing. The M0 pixel-signal checks would need redoing against it.
-
-  Structured game state from the mod is a separate question: it is privileged (01 §2), not a replacement for pixels.
+- **Observations from the mod instead of screen capture** (raised 2026-11-18; **decided 2026-11-18**, [results](../results/2026-11-18-frame-source.md)). `env=hk` now takes frames from the helper mod (`env.frames: {_target_: ModFrames}`, protocol 0.3.0 `frame_share`). At the end of each frame the mod copies the finished image, HUD included, shrinks it on the GPU to the observation size and reads it back at once (`readback: sync`). It writes it into shared memory tagged with its game frame. Measured from Python at four observation sizes against WGC and two other mod variants, it was the only option fast at every size (125 vs 53 decisions/s at 160×90, 79 vs 52 at full size) with realtime frames 1–4 ms old (WGC 12–24 ms). WGC stays available (`env/frames=wgc`). Still open: redo the M0 pixel-signal checks against mod frames before any pixel signal is used; structured game state from the mod is a separate question (privileged, 01 §2).
 
 - **More actions or input combinations in the HK action set** (raised 2026-11-18, from the first recorded demonstrations). The M2 set has 18 macros. In 3 recorded Hornet fights (1,277 steps), after cleaning inputs that change nothing the macros express (`MacroDiscrete.clean`), 3.5% of steps were still unrepresentable:
   - air attacks with a direction (`attack+jump+right`, `attack+jump+up`, `attack+jump+right+up`, ...);

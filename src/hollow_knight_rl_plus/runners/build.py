@@ -11,6 +11,7 @@ import copy
 import hashlib
 import inspect
 import json
+import logging
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -23,9 +24,17 @@ from omegaconf import DictConfig, OmegaConf
 from ..agent.model import Model, keyed
 from ..core import keys as K
 from ..core.counters import Counters
+from ..core.data import Buffer
 from ..core.events import EventBus
 from ..core.learning import StageKind
-from ..core.patches import AppliedPatch, PatchContext, apply_tricks, schema_subtrees
+from ..core.patches import (
+    AppliedPatch,
+    PatchContext,
+    apply_tricks,
+    check_applied,
+    expand_program_copies,
+    schema_subtrees,
+)
 from ..core.pipeline import StepEntry
 from ..core.registry import Registry, import_path
 from ..core.specs import Composite
@@ -35,6 +44,8 @@ from .collector import CollectTarget, record_spec
 from .driver import SyncDriver
 from .runner import Runner
 from .schedule import CollectSpec, LearnSpec, Phase
+
+log = logging.getLogger(__name__)
 
 #: Slot path → registry group; the first matching pattern wins (most specific first). ``#`` = list index.
 SLOT_GROUPS: tuple[tuple[str, str], ...] = (
@@ -48,10 +59,17 @@ SLOT_GROUPS: tuple[tuple[str, str], ...] = (
     ("algo.programs.*.stages.optimize.grad_transforms.*", "grad_transform"),
     ("algo.programs.*.stages.optimize.lr_scale", "scalar_schedule"),
     ("algo.programs.*.stages.*.*", "step"),
+    ("hooks.*", "hook"),
+    ("env.codec", "action_codec"),
+    ("env.frames", "frames"),
+    ("env.obs", "obs_pipeline"),
+    ("env.reward.*", "reward_term"),
+    ("env.termination.*", "termination_rule"),
     ("model.dist", "action_distribution"),
     ("driver", "driver"),
     ("actor.selector", "action_selector"),
     ("schedule.phases.#.collect.selector", "action_selector"),
+    ("buffer", "buffer"),
     ("buffer.sampler", "sampler"),
     ("sinks.*", "step_sink"),
 )
@@ -119,6 +137,8 @@ def resolve_targets(cfg: dict, registry: Registry) -> None:
             reserved |= set(STEP_FIELDS)
         if group == "module":
             reserved |= set(MODULE_FIELDS)
+        if group == "buffer":
+            reserved |= {"exclude"}  # read by the builder (the stored spec), not the buffer
         _check_fields(obj, {k for k in node if k not in reserved}, where)
 
 
@@ -181,6 +201,7 @@ def build_run(
     d: dict = copy.deepcopy(raw)
     run = _resolved(d, "run") or {}
     torch.manual_seed(int(run.get("seed", 0)))
+    expand_program_copies(d)  # tricks must see copied programs' steps (09 §5)
     tricks = d.get("trick") or {}
     ctx = PatchContext(tricks=list(tricks), tags=list(run.get("tags", [])))
 
@@ -237,6 +258,8 @@ def build_run(
     ctx.env_spec, ctx.source_specs = env.record_spec, source_specs
     schemas = schema_subtrees(d)
     applied += apply_tricks(d, tricks, ctx, pass_no=2, fn_resolver=registry.resolve)
+    for warning in check_applied(tricks, applied):
+        log.warning(warning)
     after = schema_subtrees(d)
     changed = sorted(k for k in schemas.keys() | after.keys() if schemas.get(k) != after.get(k))
     if changed:
@@ -285,6 +308,8 @@ def build_run(
 
     # 8. validate: key graph, specs, privilege, stage order; then the acting path
     algorithm.build(model, counters)
+    allow_privileged = bool(run.get("allow_privileged_acting", False))
+    check_codec_privilege(env, allow_privileged)
     actor = resolved.get("actor", {})
     driver = _make(
         resolved.get("driver") or {"_target_": f"{SyncDriver.__module__}.SyncDriver"},
@@ -301,7 +326,7 @@ def build_run(
         selectors["actor"],
         sinks,
         actor_device=_device(actor.get("device", "cpu")) if device is None else device,
-        allow_privileged_acting=bool(run.get("allow_privileged_acting", False)),
+        allow_privileged_acting=allow_privileged,
         events=events,
         seed=run.get("seed"),
         publish_every=int(actor.get("publish_every", 1)),
@@ -309,7 +334,9 @@ def build_run(
         recurrent_on_sync=str(actor.get("recurrent_on_sync", "defer")),
         driver=driver,
     )
-    schedule = _build_schedule(resolved.get("schedule", {}), selectors)
+    schedule = _build_schedule(
+        resolved.get("schedule", {}), selectors, programs=set(resolved.get("algo", {}).get("programs") or {})
+    )
     runner.driver.health_every_s = float(run.get("health_every_s", 60.0))
     runner.driver.validate(schedule, env.can_park)
     return Build(resolved, runner, schedule, algorithm, spec, applied)
@@ -341,6 +368,40 @@ def _build_model(node: Mapping) -> Model:
         raise BuildError(f"model: {e}") from e
 
 
+def build_hooks(cfg: DictConfig | dict, registry: Registry, output_dir: str | None, run: Build | None = None) -> dict:
+    """The event hooks of ``hooks.<name>`` (06 §6), in config order. A hook's constructor may take ``output_dir``
+    (the run directory, None in library use) and ``run`` (the built run, read-only: what a checkpoint reads); both
+    are passed when the config does not set them, and each hook decides what to do without a directory (the
+    logger prints only, the dashboard and checkpoints stay off). A hook whose optional dependency is missing is
+    skipped with a warning."""
+    raw = cfg.get("hooks")
+    nodes = (OmegaConf.to_container(raw, resolve=True) if isinstance(raw, DictConfig) else raw) or {}
+    if not isinstance(nodes, dict):
+        raise BuildError(f"hooks must be a mapping of name -> hook, got {type(nodes).__name__}")
+    resolve_targets({"hooks": nodes}, registry)
+    hooks = {}
+    for name, node in nodes.items():
+        if node is None:
+            continue
+        try:
+            hooks[name] = _make(node, output_dir=output_dir, run=run)
+        except ImportError as e:
+            log.warning("hooks.%s skipped: %s", name, e)
+    return hooks
+
+
+def check_codec_privilege(env: Any, allow_privileged: bool) -> None:
+    """The codec's ``decode()`` steers inputs with what it reads, so its ``requires_signals`` are on the acting path
+    (01 §5 step 6): privileged ones need ``run.allow_privileged_acting``."""
+    reads = [K.as_key(k) for k in getattr(getattr(env, "codec", None), "requires_signals", ())]
+    secret = [K.key_str(k) for k in reads if k in env.record_spec and env.record_spec[k].meta.privileged]
+    if secret and not allow_privileged:
+        raise BuildError(
+            f"env.codec reads privileged signals {secret}; set run.allow_privileged_acting to permit "
+            "(oracle baselines, debugging)"
+        )
+
+
 def replay_spec(spec: Composite, node: Mapping) -> Composite:
     """Replay stores the record spec minus ``buffer.exclude`` (default ``[extra]``: debug data)."""
     for k in node.get("exclude", ["extra"]) or []:
@@ -349,12 +410,17 @@ def replay_spec(spec: Composite, node: Mapping) -> Composite:
     return spec
 
 
-def _build_buffer(node: Mapping, spec: Composite, seed: int | None) -> ReplayBuffer:
-    sampler = _make(node["sampler"]) if node.get("sampler") else None
+def _build_buffer(node: Mapping, spec: Composite, seed: int | None) -> Buffer:
+    """``buffer._target_`` (default ``ReplayBuffer``; any ``Buffer``, core/data.py) with the stored record spec, the
+    run's seed and the built ``sampler`` passed in when it takes them."""
+    node = {k: v for k, v in node.items() if k != "exclude"}
+    node.setdefault("_target_", f"{ReplayBuffer.__module__}.{ReplayBuffer.__qualname__}")
+    inject: dict[str, Any] = {"spec": spec, "seed": seed}
+    sampler = node.pop("sampler", None)
+    if sampler:
+        inject["sampler"] = _make(sampler)
     try:
-        return ReplayBuffer(
-            spec, int(node.get("capacity", 100_000)), storage=node.get("storage", "memory"), sampler=sampler, seed=seed
-        )
+        return _make(node, **inject)
     except ValueError as e:
         raise BuildError(f"buffer: {e}") from e
 
@@ -383,6 +449,7 @@ def _build_program(pname: str, node: Mapping, buffer: Any, registry: Registry, p
                 continue
             step = _make(e, **policy)
             step.acting = bool(e.get("acting", False))
+            step._build_config = {k: v for k, v in e.items() if k not in ("_after_", "_before_", "_order_")}
             stages[stage][name] = StepEntry(
                 step,
                 after=tuple(e.get("_after_", ())),
@@ -443,18 +510,27 @@ def run_meta(resolved: Mapping, output_dir: str | None) -> dict:
     }
 
 
-def _build_schedule(node: Mapping, selectors: Mapping[str, Any]) -> list[Phase]:
+def _build_schedule(node: Mapping, selectors: Mapping[str, Any], programs: set[str]) -> list[Phase]:
+    """The phases; fields every driver shares (trigger, mode, program names) are checked here."""
     phases = []
     for i, p in enumerate(node.get("phases") or []):
-        collect = learn = None
-        if p.get("collect") is not None:
-            c = dict(p["collect"])
-            c.pop("selector", None)
-            target = CollectTarget(**c.pop("target", {"episodes": 1}))
-            collect = CollectSpec(
-                selector=selectors.get(f"phase{i}"), target=target, tags=tuple(c.pop("tags", ())), **c
-            )
-        if p.get("learn") is not None:
-            learn = LearnSpec(**p["learn"])
-        phases.append(Phase(p["name"], p["until"], collect, learn, tuple(p.get("on_enter") or ())))
+        try:
+            phases.append(_build_phase(i, p, selectors, programs))
+        except (ValueError, TypeError) as e:
+            raise BuildError(f"schedule.phases[{i}] ({p.get('name')}): {e}") from None
     return phases
+
+
+def _build_phase(i: int, p: Mapping, selectors: Mapping[str, Any], programs: set[str]) -> Phase:
+    collect = learn = None
+    if p.get("collect") is not None:
+        c = dict(p["collect"])
+        c.pop("selector", None)
+        target = CollectTarget(**c.pop("target", {"episodes": 1}))
+        collect = CollectSpec(selector=selectors.get(f"phase{i}"), target=target, tags=tuple(c.pop("tags", ())), **c)
+    if p.get("learn") is not None:
+        learn = LearnSpec(**p["learn"])
+        unknown = sorted(set(learn.programs) - programs) if learn.programs != "all" else []
+        if unknown:
+            raise ValueError(f"learn.programs {unknown} are not programs of algo.programs {sorted(programs)}")
+    return Phase(p["name"], p["until"], collect, learn, tuple(p.get("on_enter") or ()))
