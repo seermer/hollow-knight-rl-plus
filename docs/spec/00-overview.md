@@ -1,9 +1,8 @@
 # hollow-knight-rl-plus — framework specification: overview
 
 Status: spec v0.6 (implementation-readiness, three external review rounds, one self-review) · 2026-11-17 · no code written yet
-Builds on: [investigation and draft design](../investigations/2026-11-17-framework-design-draft.md)
 
-This spec turns the draft into interfaces. It fixes **what is pluggable, what the contracts between parts are, and what must stay open** for later work. It deliberately does not fix method-specific values (decision rate, frame size, which boss, hyperparameters, which algorithms ship first); those are configuration.
+This spec fixes **what is pluggable, what the contracts between parts are, and what must stay open** for later work. It deliberately does not fix method-specific values (decision rate, frame size, which boss, hyperparameters, which algorithms ship first); those are configuration.
 
 ## Documents
 
@@ -122,11 +121,11 @@ Defined in 09 §1.1, together with the import rules between packages: the uv `sr
 
 | Milestone | Content | Exit criterion |
 |---|---|---|
-| M0 Feasibility (done 2026-11-17, [note](../results/2026-11-17-m0-feasibility.md)) | Background-input matrix (02 §3.4), helper-mod checks (08 §7), WGC on a covered window, pixel HUD signals checked against mod values, unattended reset loop | A written feasibility note choosing default capture, input, reset and clock implementations |
+| M0 Feasibility (done 2026-11-17) | Background-input matrix (02 §3.4), helper-mod checks (08 §7), WGC on a covered window, pixel HUD signals checked against mod values, unattended reset loop | A written feasibility note choosing default capture, input, reset and clock implementations |
 | M1 Core (done 2026-11-17, [results](../results/2026-11-17-m1-atari-sanity.md)) | `core`, `ops`, data layer, `PipelineAlgorithm`, `SyncDriver`, `MockEnv`, Atari env, **one** baseline preset (Rainbow; PPO follows in M3), `hkrl check` | The preset passes a short Atari sanity check (learns clearly above random on a small set of games within a fixed step budget; not a full reference-curve reproduction); key validation catches miswired presets; the preset × trick matrix runs on `MockEnv` |
-| M2 HK end to end (done 2026-11-18, [results](../results/2026-11-18-m2-hk-end-to-end.md)) | `HKEnv` with the v1 parts chosen in M0, episode files with budgets, evaluation phase, the M1 preset on one scenario | The **acceptance config** passes: reset reliability, usable decisions per second, unattended training duration, no input reaching the user's apps, and evaluation results, each with a threshold set in the run config (`conf/acceptance/`), not in this spec |
+| M2 HK end to end (done 2026-11-18) | `HKEnv` with the v1 parts chosen in M0, episode files with budgets, evaluation phase, the M1 preset on one scenario | The **acceptance config** passes: reset reliability, usable decisions per second, unattended training duration, no input reaching the user's apps, and evaluation results, each with a threshold set in the run config (`conf/acceptance/`), not in this spec |
 | M3 Breadth (done 2026-11-18, [results](../results/2026-11-18-m3-breadth.md)) | The second baseline preset, its Atari reference curves, demo recorder, offline sources and presets, offline → online phases, recurrent actor path | Same data reused across on-/off-/offline presets; both baselines reproduce reference curves on a few Atari games |
-| M4 Deferred features (done 2026-11-18, [results](../results/2026-11-18-m4-deferred.md)) | Hybrid codecs, `AsyncDriver`, world-model programs | Each lands with no change to contracts in 01–06 (checked by review) |
+| M4 Deferred features (done 2026-11-18) | Hybrid codecs, `AsyncDriver`, world-model programs | Each lands with no change to contracts in 01–06 (checked by review) |
 
 Which algorithms, bosses, rates and acceptance thresholds are used at each milestone is run configuration, not part of the spec. The order puts one complete Hollow Knight path (M2) before breadth (M3), so the env, timing and reset contracts are proven on the real game before more methods depend on them.
 

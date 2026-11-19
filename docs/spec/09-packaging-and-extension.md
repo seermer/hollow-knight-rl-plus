@@ -182,7 +182,7 @@ algo:                         # then what it changes
 | `hkrl check --config <file>` | Compose and validate a config without running anything: key graph, specs, privilege, capabilities, resolved stage order. The fastest way to test a new trick |
 | `hkrl list` | List registered components by group (with the keys each provides), and the presets and tricks of every config group |
 
-`resume` and `eval` take a run's name. The M0 feasibility probes stay scripts (`scripts/`, needed only when setting up a machine or a game version); a `dataset` command is deferred until there is a need (datasets load through config today).
+`resume` and `eval` take a run's name. A `dataset` command is deferred until there is a need (datasets load through config today).
 
 All commands also work as library calls (see above).
 

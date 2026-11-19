@@ -121,5 +121,3 @@ Signals from the mod are information the pixels do not contain. The data contrac
 | Signal alignment | Signal frame counters line up with the shared frames (latency measured) |
 | Reset | 100 consecutive resets without manual intervention |
 | Time control | Step-locked and accelerated runs reproduce a scripted sequence's outcome; paused game still yields frames |
-
-Results: [M0 feasibility note](../results/2026-11-17-m0-feasibility.md); rerun with `scripts/m0_hk_feasibility.py` after game or mod updates.
