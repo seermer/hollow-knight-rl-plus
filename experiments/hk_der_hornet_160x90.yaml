@@ -1,0 +1,68 @@
+# Hornet observation ablation. The two larger runs inherit the shared DER settings here.
+defaults:
+  - /experiment/hk_hornet
+
+env:
+  # The M2 save's loadout: Kingsoul, Mark of Pride, Quick Slash, Longnail, Unbreakable Strength. Without charms
+  # every resolution stayed near random play (2026-11-19), so there was nothing to compare.
+  scenario:
+    charms: [36, 13, 32, 18, 25]
+  window: [640, 360]
+  obs: {color: gray, crop: [0, 0, 640, 360], size: [90, 160], pad: null}
+
+run:
+  # Heights after the two 5x5, stride-5 convolutions, indexed by observation height.
+  der_conv_heights: {'90': 3, '160': 6, '224': 8}
+
+model:
+  modules:
+    encoder:
+      _target_: torch.nn.Sequential
+      in_keys: [obs/pixels]
+      out_keys: [pred/latent]
+      _args_:
+        - _target_: hollow_knight_rl_plus.nn.encoders.ConvEncoder
+          channels: [32, 64]
+          kernels: [5, 5]
+          strides: [5, 5]
+        # Restore the feature map after ConvEncoder flattens it. Fix its size before the Q head.
+        - _target_: torch.nn.Unflatten
+          dim: -1
+          unflattened_size: [64, '${oc.select:run.der_conv_heights.${env.obs.size.0}}', -1]
+        - {_target_: torch.nn.AdaptiveAvgPool2d, output_size: [3, 6]}
+        - {_target_: torch.nn.Flatten}
+    q_head: {hidden: 256, sigma0: 0.1}
+
+buffer:
+  capacity: 120000
+  sampler:
+    alpha: 0.5
+    beta: {_target_: Linear, start: 0.4, end: 1.0, steps: 120000}
+
+algo:
+  programs:
+    main:
+      stages:
+        prepare:
+          nstep: {n: 20}
+        optimize:
+          optimizer: {lr: 1.0e-4, eps: 1.5e-4}
+        after:
+          target: {every: 2000}
+
+# ~118k updates: checkpoints at 24k, 48k, 72k, 96k and the end (each also keeps the replay, up to 9.5 GB).
+hooks:
+  checkpoint: {every: {updates: 24000}}
+
+schedule:
+  phases:
+    - name: warmup
+      until: {env_steps: 1600}
+      collect: {selector: {_target_: Uniform}, target: {steps: 100}}
+    - name: train
+      until: {env_steps: 120000}
+      collect: {mode: train, target: {steps: 1}}
+      learn: {trigger: every_k_steps, ratio: 1.0}
+    - name: eval
+      until: {phase.episodes: 10}
+      collect: {mode: eval, sinks: [episodes], tags: [eval], target: {episodes: 1}}

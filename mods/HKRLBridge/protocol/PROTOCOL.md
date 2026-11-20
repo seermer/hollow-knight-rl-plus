@@ -132,7 +132,7 @@ game respawns the hero at the save's bench with full health.
 | Message | Reply (when done) |
 |---|---|
 | `reset.load_save {slot, timeout_s}` | `reset.ready {scene}`: from the title menu, load a slot of the isolated save folder and stand up from the bench |
-| `reset.boss {scene, level, return_gate?, hp_full?, mp?, timeout_s}` | `reset.ready {scene, level, bosses}`: start a Hall of Gods fight (level 0/1/2 = attuned/ascended/radiant) |
+| `reset.boss {scene, level, return_gate?, hp_full?, mp?, charms?, timeout_s}` | `reset.ready {scene, level, bosses, charms}`: start a Hall of Gods fight (level 0/1/2 = attuned/ascended/radiant); `charms` (charm numbers 1-40) replaces the equipped charms first, absent keeps the save's; the reply lists those equipped |
 | `reset.statues` | the statues of the current scene |
 | `reset.hero_hp {hp}` | test hook: set the hero's health |
 | `reset.cancel` | abort a running reset |

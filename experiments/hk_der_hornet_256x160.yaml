@@ -1,0 +1,5 @@
+defaults:
+  - hk_der_hornet_160x90
+
+env:
+  obs: {crop: [24, 0, 576, 360], size: [160, 256]}

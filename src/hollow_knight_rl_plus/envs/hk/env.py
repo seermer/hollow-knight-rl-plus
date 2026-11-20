@@ -379,9 +379,11 @@ class HKEnv:
         self.mod.request({"type": "time.mode", "mode": "realtime"})  # resets need frames to run; leaves a pause
         sc = self.scenario
         req = {"type": "reset.boss", "scene": sc["scene"], "level": int(sc["level"])}
-        req |= {k: sc[k] for k in ("hp_full", "mp", "return_gate") if k in sc}
+        req |= {k: sc[k] for k in ("hp_full", "mp", "return_gate", "charms") if sc.get(k) is not None}
         timeout = float(sc.get("timeout_s", 60.0))
         ready = self.mod.request({**req, "timeout_s": timeout}, timeout=timeout + 10.0)
+        if not self.stats["resets"]:
+            log.info("fight %s level %s, charms equipped: %s", sc["scene"], sc["level"], ready.get("charms"))
         self._boss = parts.BossTracker.from_ready(ready.get("bosses") or [])
         if not self._boss.hp:
             raise EnvFault(f"reset.ready listed no bosses for {sc['scene']}")

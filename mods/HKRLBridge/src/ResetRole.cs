@@ -15,8 +15,9 @@ namespace HKRLBridge
     /// <list type="bullet">
     /// <item><c>reset.load_save {slot}</c>: from the title menu, load a save slot (of the isolated save dir)
     /// and wait until the hero is in control.</item>
-    /// <item><c>reset.boss {scene, level, return_gate?, hp_full?, mp?}</c>: start a Hall of Gods fight the way
-    /// a statue does (boss level 0/1/2 = attuned/ascended/radiant) and wait until the fight is ready.</item>
+    /// <item><c>reset.boss {scene, level, return_gate?, hp_full?, mp?, charms?}</c>: start a Hall of Gods fight the way
+    /// a statue does (boss level 0/1/2 = attuned/ascended/radiant) and wait until the fight is ready. <c>charms</c>
+    /// (charm numbers) replaces the equipped charms first; absent keeps the save's.</item>
     /// <item><c>reset.statues</c>: list the statues of the current scene (scene names, return gates).</item>
     /// </list>
     /// Jobs need frames to run, so they are refused while time is step-locked.
@@ -155,6 +156,7 @@ namespace HKRLBridge
             string returnGate = (string)m["return_gate"];
             bool hpFull = (bool?)m["hp_full"] ?? true;
             int? mp = (int?)m["mp"];
+            int[] charms = (m["charms"] as JArray)?.Select(t => (int)t).ToArray();   // null: keep the save's
             if (!Application.CanStreamedLevelBeLoaded(scene)) throw new ArgumentException($"scene '{scene}' does not exist");
 
             _phase = "waiting until a transition is possible";
@@ -181,6 +183,8 @@ namespace HKRLBridge
                 yield return null;
             }
             _phase = "waiting until a transition is possible";
+
+            if (charms != null) SetCharms(charms);   // before the fight loads, so it starts with them
 
             _phase = "starting the transition";
             StaticVariableList.SetValue("bossSceneToLoad", scene);
@@ -211,8 +215,34 @@ namespace HKRLBridge
             var bosses = new JArray();
             foreach (var hm in BossSceneController.Instance.bosses ?? Array.Empty<HealthManager>())
                 if (hm != null) bosses.Add(new JObject { ["id"] = hm.GetInstanceID(), ["name"] = hm.gameObject.name, ["hp"] = hm.hp });
-            Bridge.Reply(_req, new JObject { ["type"] = "reset.ready", ["scene"] = scene, ["level"] = level, ["bosses"] = bosses });
+            Bridge.Reply(_req, new JObject
+            {
+                ["type"] = "reset.ready", ["scene"] = scene, ["level"] = level, ["bosses"] = bosses,
+                ["charms"] = new JArray(EquippedCharms()),
+            });
         }
+
+        /// <summary>Equips exactly <paramref name="ids"/> (charm numbers 1-40), the way closing the charm menu
+        /// applies a change: notches recounted, the hero's stats updated, charm effects told to check again.</summary>
+        private static void SetCharms(int[] ids)
+        {
+            var pd = PlayerData.instance;
+            for (int i = 1; i <= 40; i++) pd.SetBool($"equippedCharm_{i}", false);
+            pd.equippedCharms.Clear();
+            foreach (int id in ids)
+            {
+                pd.SetBool($"equippedCharm_{id}", true);
+                pd.equippedCharms.Add(id);
+            }
+            pd.CalculateNotchesUsed();
+            pd.overcharmed = pd.charmSlotsFilled > pd.charmSlots;
+            HeroController.instance.CharmUpdate();
+            PlayMakerFSM.BroadcastEvent("CHARM EQUIP CHECK");
+            PlayMakerFSM.BroadcastEvent("CHARM INDICATOR CHECK");
+        }
+
+        private static int[] EquippedCharms() =>
+            Enumerable.Range(1, 40).Where(i => PlayerData.instance.GetBool($"equippedCharm_{i}")).ToArray();
 
         /// <summary>Waits wall-clock seconds (frame rates vary too much for frame counts).</summary>
         private static IEnumerator Wait(double seconds)
